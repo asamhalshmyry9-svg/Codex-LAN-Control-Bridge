@@ -1,0 +1,10 @@
+.venv/
+build/
+dist/
+release/
+.package-work/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+assets/app-icon-chroma.png

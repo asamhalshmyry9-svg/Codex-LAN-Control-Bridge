@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import pytest
+
+from codex_lan_bridge.auth import build_challenge_response, make_password_record, new_secret_b64, verify_challenge_response
+from codex_lan_bridge.protocol import BridgeProtocolError, parse_message, request, success_response
+
+
+def test_challenge_response_accepts_correct_password() -> None:
+    record = make_password_record("bridge-password")
+    challenge = new_secret_b64(32)
+    response = build_challenge_response("bridge-password", record.salt_b64, challenge, record.iterations)
+
+    assert verify_challenge_response(record, challenge, response)
+
+
+def test_challenge_response_rejects_wrong_password() -> None:
+    record = make_password_record("bridge-password")
+    challenge = new_secret_b64(32)
+    response = build_challenge_response("wrong-password", record.salt_b64, challenge, record.iterations)
+
+    assert not verify_challenge_response(record, challenge, response)
+
+
+def test_request_envelope_round_trip() -> None:
+    envelope = request("fs.stat", {"path": "C:\\Temp"}, request_id="abc")
+    parsed = parse_message(envelope.to_json())
+
+    assert parsed.id == "abc"
+    assert parsed.type == "request"
+    assert parsed.op == "fs.stat"
+    assert parsed.payload == {"path": "C:\\Temp"}
+
+
+def test_response_envelope_round_trip() -> None:
+    envelope = success_response("abc", {"ok": True})
+    parsed = parse_message(envelope.to_json())
+
+    assert parsed.id == "abc"
+    assert parsed.type == "response"
+    assert parsed.ok is True
+    assert parsed.payload == {"ok": True}
+
+
+def test_invalid_envelope_shape_raises() -> None:
+    with pytest.raises(BridgeProtocolError):
+        parse_message('{"type":"banana"}')

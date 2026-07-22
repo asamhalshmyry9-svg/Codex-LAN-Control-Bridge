@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex 内网控制桥"
+  short_description: "从任意组网设备控制局域网内的 Windows 电脑。"
+  default_prompt: "使用 $codex-lan-bridge 列出组网目标，并在指定 Windows 设备上运行 PowerShell 命令。"
