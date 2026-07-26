@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from codex_lan_bridge.auth import build_challenge_response, make_password_record, new_secret_b64, verify_challenge_response
+from codex_lan_bridge.constants import PROTOCOL_VERSION
 from codex_lan_bridge.protocol import BridgeProtocolError, parse_message, request, success_response
 
 
@@ -45,3 +46,9 @@ def test_response_envelope_round_trip() -> None:
 def test_invalid_envelope_shape_raises() -> None:
     with pytest.raises(BridgeProtocolError):
         parse_message('{"type":"banana"}')
+
+
+def test_additive_desktop_release_keeps_rolling_protocol_compatibility() -> None:
+    # v1.0 nodes advertise protocol 2. Desktop routing is additive, so v1.1
+    # must accept that challenge during GUI-driven rolling updates.
+    assert PROTOCOL_VERSION == 2
