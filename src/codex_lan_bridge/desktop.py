@@ -1,0 +1,730 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import ctypes
+import os
+import re
+import threading
+import time
+from ctypes import wintypes
+from typing import Any
+
+from .config import load_settings, update_settings
+
+
+class DesktopOperationError(RuntimeError):
+    pass
+
+
+if os.name == "nt":
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    ULONG_PTR = wintypes.WPARAM
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        ]
+
+    class INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", INPUTUNION)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+    user32.GetDC.restype = wintypes.HDC
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetWindowDC.restype = wintypes.HDC
+    user32.GetWindowDC.argtypes = [wintypes.HWND]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetDesktopWindow.restype = wintypes.HWND
+    user32.OpenInputDesktop.restype = wintypes.HANDLE
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        wintypes.LPVOID,
+        ctypes.POINTER(BITMAPINFO),
+        wintypes.UINT,
+    ]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+ES_CONTINUOUS = 0x80000000
+SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
+BI_RGB = 0
+SW_RESTORE = 9
+PW_RENDERFULLCONTENT = 2
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+
+VK: dict[str, int] = {
+    "backspace": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "pause": 0x13,
+    "capslock": 0x14,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "rwin": 0x5C,
+    "apps": 0x5D,
+    "numlock": 0x90,
+    "scrolllock": 0x91,
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+}
+VK.update({f"f{number}": 0x6F + number for number in range(1, 25)})
+
+
+class AvailabilityGuard:
+    def __init__(self) -> None:
+        settings = load_settings()
+        self._persistent = bool(settings.get("keep_remote_available", False))
+        self._leases: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._active = False
+        self._last_result = 0
+        self._last_keepalive = 0.0
+        self._thread = threading.Thread(
+            target=self._run,
+            name="CodexLanBridgeAvailabilityGuard",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def acquire(self, owner: str, ttl_sec: int | float = 600) -> dict[str, Any]:
+        owner = str(owner or "codex").strip()[:128] or "codex"
+        ttl = max(30, min(float(ttl_sec), 86_400))
+        with self._lock:
+            self._leases[owner] = time.monotonic() + ttl
+        self._wake.set()
+        return self.status()
+
+    def release(self, owner: str) -> dict[str, Any]:
+        with self._lock:
+            self._leases.pop(str(owner or "codex").strip() or "codex", None)
+        self._wake.set()
+        return self.status()
+
+    def set_persistent(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._persistent = bool(enabled)
+        update_settings(keep_remote_available=bool(enabled))
+        self._wake.set()
+        return self.status()
+
+    def status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            self._expire_locked(now)
+            leases = {
+                owner: max(0, round(expires_at - now, 1))
+                for owner, expires_at in self._leases.items()
+            }
+            return {
+                "persistent": self._persistent,
+                "temporary": bool(leases),
+                "active": self._active,
+                "leases": leases,
+                "execution_state_result": self._last_result,
+                "last_input_keepalive": self._last_keepalive,
+                "manual_lock_and_sleep_allowed": True,
+            }
+
+    def _expire_locked(self, now: float) -> None:
+        self._leases = {owner: expires for owner, expires in self._leases.items() if expires > now}
+
+    def _desired(self) -> bool:
+        with self._lock:
+            self._expire_locked(time.monotonic())
+            return self._persistent or bool(self._leases)
+
+    def _run(self) -> None:
+        while True:
+            desired = self._desired()
+            if os.name == "nt":
+                flags = ES_CONTINUOUS
+                if desired:
+                    flags |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                self._last_result = int(kernel32.SetThreadExecutionState(flags))
+                if desired and _input_desktop_available():
+                    # A zero-distance mouse event resets user-idle policies without moving the pointer.
+                    # It cannot unlock a manually locked Windows session.
+                    try:
+                        _send_inputs([_mouse_input(MOUSEEVENTF_MOVE)])
+                        self._last_keepalive = time.time()
+                    except DesktopOperationError:
+                        # Secure/locked desktops reject injected input. Keep the
+                        # power request alive without crossing that boundary.
+                        pass
+            self._active = desired and bool(self._last_result)
+            self._wake.wait(timeout=45 if desired else 300)
+            self._wake.clear()
+
+
+_availability_guard: AvailabilityGuard | None = None
+_availability_guard_lock = threading.Lock()
+
+
+def get_availability_guard() -> AvailabilityGuard:
+    global _availability_guard
+    with _availability_guard_lock:
+        if _availability_guard is None:
+            _availability_guard = AvailabilityGuard()
+        return _availability_guard
+
+
+def availability(payload: dict[str, Any]) -> dict[str, Any]:
+    guard = get_availability_guard()
+    action = str(payload.get("action") or "status").lower()
+    owner = str(payload.get("owner") or "codex")
+    if action == "status":
+        return guard.status()
+    if action == "acquire":
+        return guard.acquire(owner, payload.get("ttl_sec", 600))
+    if action == "release":
+        return guard.release(owner)
+    if action in {"set_persistent", "persistent"}:
+        return guard.set_persistent(bool(payload.get("enabled", True)))
+    raise DesktopOperationError(f"Unsupported availability action: {action}")
+
+
+def _require_windows() -> None:
+    if os.name != "nt":
+        raise DesktopOperationError("Desktop control is available only on Windows.")
+
+
+def _virtual_bounds() -> tuple[int, int, int, int]:
+    x = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    y = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    width = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    height = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    if width <= 0 or height <= 0:
+        raise DesktopOperationError("No interactive Windows desktop is available.")
+    return x, y, width, height
+
+
+def _input_desktop_available() -> bool:
+    handle = user32.OpenInputDesktop(0, False, 0x0100)
+    if not handle:
+        return False
+    user32.CloseDesktop(handle)
+    return True
+
+
+def _window_text(hwnd: int) -> str:
+    length = int(user32.GetWindowTextLengthW(hwnd))
+    buffer = ctypes.create_unicode_buffer(max(1, length + 1))
+    user32.GetWindowTextW(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
+def _window_class(hwnd: int) -> str:
+    buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
+def _window_rect(hwnd: int, *, client: bool = False) -> tuple[int, int, int, int]:
+    if not user32.IsWindow(hwnd):
+        raise DesktopOperationError(f"Window does not exist: {hwnd}")
+    if client:
+        rect = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            raise DesktopOperationError(f"GetClientRect failed: {ctypes.get_last_error()}")
+        origin = wintypes.POINT(rect.left, rect.top)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            raise DesktopOperationError(f"ClientToScreen failed: {ctypes.get_last_error()}")
+        return origin.x, origin.y, rect.right - rect.left, rect.bottom - rect.top
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise DesktopOperationError(f"GetWindowRect failed: {ctypes.get_last_error()}")
+    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+
+
+def capabilities() -> dict[str, Any]:
+    _require_windows()
+    x, y, width, height = _virtual_bounds()
+    return {
+        "platform": "windows",
+        "interactive_desktop": _input_desktop_available(),
+        "virtual_screen": {"x": x, "y": y, "width": width, "height": height},
+        "operations": ["availability", "capabilities", "windows", "screenshot", "activate", "mouse", "key", "type", "batch"],
+        "capture": ["virtual-screen", "visible-window", "print-window"],
+        "input": "SendInput",
+    }
+
+
+def list_windows(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    title_pattern = str(payload.get("title") or "").strip()
+    regex = re.compile(title_pattern, re.IGNORECASE) if title_pattern else None
+    include_hidden = bool(payload.get("include_hidden", False))
+    limit = max(1, min(int(payload.get("limit", 256)), 1024))
+    foreground = int(user32.GetForegroundWindow() or 0)
+    windows: list[dict[str, Any]] = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(hwnd: int, _lparam: int) -> bool:
+        if len(windows) >= limit:
+            return False
+        visible = bool(user32.IsWindowVisible(hwnd))
+        if not include_hidden and not visible:
+            return True
+        title = _window_text(hwnd)
+        if not title or (regex and regex.search(title) is None):
+            return True
+        try:
+            x, y, width, height = _window_rect(hwnd)
+        except DesktopOperationError:
+            return True
+        if width <= 0 or height <= 0:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        windows.append(
+            {
+                "hwnd": int(hwnd),
+                "title": title,
+                "class_name": _window_class(hwnd),
+                "pid": int(pid.value),
+                "visible": visible,
+                "minimized": bool(user32.IsIconic(hwnd)),
+                "foreground": int(hwnd) == foreground,
+                "rect": {"x": x, "y": y, "width": width, "height": height},
+            }
+        )
+        return True
+
+    callback = callback_type(visit)
+    ctypes.set_last_error(0)
+    if not user32.EnumWindows(callback, 0):
+        error = ctypes.get_last_error()
+        if error:
+            raise DesktopOperationError(f"EnumWindows failed: {error}")
+    return {"windows": windows, "count": len(windows), "foreground_hwnd": foreground}
+
+
+def _capture_bgra(x: int, y: int, width: int, height: int, hwnd: int | None, print_window: bool) -> bytes:
+    if width <= 0 or height <= 0 or width * height > 33_177_600:
+        raise DesktopOperationError(f"Invalid capture size: {width}x{height}")
+    screen_dc = user32.GetDC(0)
+    memory_dc = gdi32.CreateCompatibleDC(screen_dc)
+    bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+    old_object = gdi32.SelectObject(memory_dc, bitmap)
+    try:
+        captured = False
+        if hwnd and print_window:
+            captured = bool(user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT))
+        if not captured:
+            captured = bool(gdi32.BitBlt(memory_dc, 0, 0, width, height, screen_dc, x, y, SRCCOPY | CAPTUREBLT))
+        if not captured:
+            raise DesktopOperationError(f"Desktop capture failed: {ctypes.get_last_error()}")
+        info = BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = BI_RGB
+        buffer = ctypes.create_string_buffer(width * height * 4)
+        rows = gdi32.GetDIBits(memory_dc, bitmap, 0, height, buffer, ctypes.byref(info), 0)
+        if rows != height:
+            raise DesktopOperationError(f"GetDIBits returned {rows}/{height} rows")
+        return buffer.raw
+    finally:
+        if old_object:
+            gdi32.SelectObject(memory_dc, old_object)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if memory_dc:
+            gdi32.DeleteDC(memory_dc)
+        if screen_dc:
+            user32.ReleaseDC(0, screen_dc)
+
+
+def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    hwnd_value = payload.get("hwnd")
+    hwnd = int(hwnd_value) if hwnd_value not in (None, "") else None
+    client = bool(payload.get("client", False))
+    if hwnd:
+        x, y, width, height = _window_rect(hwnd, client=client)
+    else:
+        x, y, width, height = _virtual_bounds()
+    region = payload.get("region")
+    if isinstance(region, dict):
+        x = int(region.get("x", x))
+        y = int(region.get("y", y))
+        width = int(region.get("width", width))
+        height = int(region.get("height", height))
+    raw = _capture_bgra(x, y, width, height, hwnd, bool(payload.get("print_window", bool(hwnd))))
+
+    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
+    from PyQt6.QtGui import QImage
+
+    image = QImage(raw, width, height, width * 4, QImage.Format.Format_ARGB32).copy()
+    max_width = max(320, min(int(payload.get("max_width", 1920)), 7680))
+    if image.width() > max_width:
+        image = image.scaledToWidth(max_width, Qt.TransformationMode.SmoothTransformation)
+    image_format = str(payload.get("format") or "jpeg").lower()
+    if image_format not in {"jpeg", "jpg", "png"}:
+        raise DesktopOperationError("Screenshot format must be jpeg or png.")
+    qt_format = b"JPG" if image_format in {"jpeg", "jpg"} else b"PNG"
+    quality = max(20, min(int(payload.get("quality", 78)), 100))
+    encoded = QByteArray()
+    output = QBuffer(encoded)
+    output.open(QIODevice.OpenModeFlag.WriteOnly)
+    if not image.save(output, qt_format.decode("ascii"), quality if qt_format == b"JPG" else -1):
+        raise DesktopOperationError("Qt failed to encode screenshot.")
+    data = bytes(encoded)
+    max_bytes = max(256 * 1024, min(int(payload.get("max_bytes", 3_500_000)), 12_000_000))
+    if len(data) > max_bytes:
+        raise DesktopOperationError(
+            f"Encoded screenshot is {len(data)} bytes; lower max_width/quality or use jpeg (limit {max_bytes})."
+        )
+    return {
+        "image_b64": base64.b64encode(data).decode("ascii"),
+        "mime_type": "image/jpeg" if qt_format == b"JPG" else "image/png",
+        "bytes": len(data),
+        "width": image.width(),
+        "height": image.height(),
+        "source_rect": {"x": x, "y": y, "width": width, "height": height},
+        "hwnd": hwnd,
+        "captured_at": time.time(),
+    }
+
+
+def activate(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    hwnd = int(payload.get("hwnd") or 0)
+    if not hwnd or not user32.IsWindow(hwnd):
+        raise DesktopOperationError(f"Window does not exist: {hwnd}")
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    foreground = int(user32.GetForegroundWindow() or 0)
+    current_thread = int(user32.GetCurrentThreadId())
+    foreground_thread = int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
+    target_thread = int(user32.GetWindowThreadProcessId(hwnd, None))
+    attached_foreground = bool(foreground_thread and foreground_thread != current_thread)
+    attached_target = bool(target_thread and target_thread != current_thread)
+    if attached_foreground:
+        user32.AttachThreadInput(current_thread, foreground_thread, True)
+    if attached_target:
+        user32.AttachThreadInput(current_thread, target_thread, True)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+    finally:
+        if attached_target:
+            user32.AttachThreadInput(current_thread, target_thread, False)
+        if attached_foreground:
+            user32.AttachThreadInput(current_thread, foreground_thread, False)
+    now = int(user32.GetForegroundWindow() or 0)
+    return {"hwnd": hwnd, "foreground_hwnd": now, "activated": now == hwnd, "title": _window_text(hwnd)}
+
+
+def _send_inputs(items: list[INPUT]) -> None:
+    if not items:
+        return
+    array_type = INPUT * len(items)
+    sent = int(user32.SendInput(len(items), array_type(*items), ctypes.sizeof(INPUT)))
+    if sent != len(items):
+        raise DesktopOperationError(f"SendInput accepted {sent}/{len(items)} events: {ctypes.get_last_error()}")
+
+
+def _mouse_input(flags: int, data: int = 0, dx: int = 0, dy: int = 0) -> INPUT:
+    return INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0))
+
+
+def _resolve_point(payload: dict[str, Any]) -> tuple[int, int] | None:
+    if payload.get("x") is None or payload.get("y") is None:
+        return None
+    x, y = int(payload["x"]), int(payload["y"])
+    hwnd_value = payload.get("hwnd")
+    if hwnd_value not in (None, ""):
+        hwnd = int(hwnd_value)
+        point = wintypes.POINT(x, y)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(point)):
+            raise DesktopOperationError(f"ClientToScreen failed: {ctypes.get_last_error()}")
+        x, y = point.x, point.y
+    return x, y
+
+
+def _absolute_mouse_move(x: int, y: int) -> INPUT:
+    vx, vy, width, height = _virtual_bounds()
+    normalized_x = round((x - vx) * 65535 / max(1, width - 1))
+    normalized_y = round((y - vy) * 65535 / max(1, height - 1))
+    return _mouse_input(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        dx=max(0, min(65535, normalized_x)),
+        dy=max(0, min(65535, normalized_y)),
+    )
+
+
+def mouse(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    if payload.get("activate") and payload.get("hwnd"):
+        activate({"hwnd": payload["hwnd"]})
+    action = str(payload.get("action") or "click").lower()
+    point = _resolve_point(payload)
+    items: list[INPUT] = []
+    if point is not None:
+        items.append(_absolute_mouse_move(*point))
+    button = str(payload.get("button") or "left").lower()
+    flags = {
+        "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+    if action == "move":
+        if point is None:
+            raise DesktopOperationError("Mouse move requires x and y.")
+    elif action in {"click", "double_click", "down", "up"}:
+        if button not in flags:
+            raise DesktopOperationError(f"Unsupported mouse button: {button}")
+        down_flag, up_flag = flags[button]
+        if action == "down":
+            items.append(_mouse_input(down_flag))
+        elif action == "up":
+            items.append(_mouse_input(up_flag))
+        else:
+            count = 2 if action == "double_click" else max(1, min(int(payload.get("count", 1)), 10))
+            for _ in range(count):
+                items.extend((_mouse_input(down_flag), _mouse_input(up_flag)))
+    elif action in {"scroll", "hscroll"}:
+        delta = int(payload.get("delta", 0))
+        if not delta:
+            raise DesktopOperationError("Mouse scroll requires a non-zero delta.")
+        items.append(_mouse_input(MOUSEEVENTF_WHEEL if action == "scroll" else MOUSEEVENTF_HWHEEL, delta))
+    else:
+        raise DesktopOperationError(f"Unsupported mouse action: {action}")
+    _send_inputs(items)
+    cursor = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(cursor))
+    return {"action": action, "button": button, "cursor": {"x": cursor.x, "y": cursor.y}, "events": len(items)}
+
+
+def _vk_for(key_name: str) -> int:
+    normalized = key_name.strip().lower().replace("-", "").replace("_", "")
+    for known, value in VK.items():
+        if known.replace("_", "") == normalized:
+            return value
+    if len(key_name) == 1 and key_name.upper() in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        return ord(key_name.upper())
+    raise DesktopOperationError(f"Unsupported key name: {key_name}")
+
+
+def _key_input(vk: int, key_up: bool = False) -> INPUT:
+    return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP if key_up else 0, 0, 0))
+
+
+def key(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    if payload.get("activate") and payload.get("hwnd"):
+        activate({"hwnd": payload["hwnd"]})
+    value = payload.get("keys") or payload.get("key")
+    if isinstance(value, str):
+        names = [item.strip() for item in value.split("+") if item.strip()]
+    elif isinstance(value, list):
+        names = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        names = []
+    if not names:
+        raise DesktopOperationError("Key operation requires key or keys.")
+    virtual_keys = [_vk_for(item) for item in names]
+    action = str(payload.get("action") or "press").lower()
+    repeat = max(1, min(int(payload.get("repeat", 1)), 100))
+    items: list[INPUT] = []
+    for _ in range(repeat):
+        if action in {"press", "down"}:
+            items.extend(_key_input(vk) for vk in virtual_keys)
+        if action in {"press", "up"}:
+            items.extend(_key_input(vk, True) for vk in reversed(virtual_keys))
+    if action not in {"press", "down", "up"}:
+        raise DesktopOperationError(f"Unsupported key action: {action}")
+    _send_inputs(items)
+    return {"keys": names, "action": action, "repeat": repeat, "events": len(items)}
+
+
+def type_text(payload: dict[str, Any]) -> dict[str, Any]:
+    _require_windows()
+    if payload.get("activate") and payload.get("hwnd"):
+        activate({"hwnd": payload["hwnd"]})
+    value = str(payload.get("text") or "")
+    if len(value) > 100_000:
+        raise DesktopOperationError("Text input is limited to 100000 characters.")
+    interval_ms = max(0, min(int(payload.get("interval_ms", 0)), 1000))
+    units = [int.from_bytes(value.encode("utf-16le")[index : index + 2], "little") for index in range(0, len(value.encode("utf-16le")), 2)]
+    if interval_ms:
+        for unit in units:
+            _send_inputs(
+                [
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, unit, KEYEVENTF_UNICODE, 0, 0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)),
+                ]
+            )
+            time.sleep(interval_ms / 1000)
+    else:
+        items: list[INPUT] = []
+        for unit in units:
+            items.extend(
+                [
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, unit, KEYEVENTF_UNICODE, 0, 0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)),
+                ]
+            )
+        _send_inputs(items)
+    return {"characters": len(value), "utf16_units": len(units), "interval_ms": interval_ms}
+
+
+def batch(payload: dict[str, Any]) -> dict[str, Any]:
+    actions = payload.get("actions")
+    if not isinstance(actions, list) or not actions:
+        raise DesktopOperationError("Batch requires a non-empty actions list.")
+    if len(actions) > 64:
+        raise DesktopOperationError("Batch is limited to 64 actions.")
+    results: list[dict[str, Any]] = []
+    total_pause_ms = 0
+    for index, item in enumerate(actions):
+        if not isinstance(item, dict):
+            raise DesktopOperationError(f"Batch action {index} must be an object.")
+        operation = str(item.get("op") or item.get("operation") or "")
+        action_payload = {key: value for key, value in item.items() if key not in {"op", "operation"}}
+        if operation == "pause":
+            pause_ms = max(0, min(int(action_payload.get("ms", 0)), 5000))
+            total_pause_ms += pause_ms
+            if total_pause_ms > 30_000:
+                raise DesktopOperationError("Batch pause time is limited to 30 seconds.")
+            time.sleep(pause_ms / 1000)
+            results.append({"pause_ms": pause_ms})
+            continue
+        if operation in {"batch", "screenshot"}:
+            raise DesktopOperationError(f"Batch does not allow operation: {operation}")
+        results.append(execute_desktop_operation(f"desktop.{operation}", action_payload))
+    return {"results": results, "count": len(results)}
+
+
+def execute_desktop_operation(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    operation = op.removeprefix("desktop.")
+    handlers = {
+        "availability": availability,
+        "capabilities": capabilities,
+        "windows": list_windows,
+        "screenshot": screenshot,
+        "activate": activate,
+        "mouse": mouse,
+        "key": key,
+        "type": type_text,
+        "batch": batch,
+    }
+    handler = handlers.get(operation)
+    if handler is None:
+        raise DesktopOperationError(f"Unsupported desktop operation: {operation}")
+    if operation != "availability":
+        get_availability_guard().acquire("desktop-auto", payload.get("availability_ttl_sec", 600))
+    if handler is capabilities:
+        return capabilities()
+    return handler(payload)
+
+
+async def execute_desktop_operation_async(op: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return await asyncio.to_thread(execute_desktop_operation, op, payload)

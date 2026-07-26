@@ -18,6 +18,7 @@ from .constants import (
     HEARTBEAT_TIMEOUT_SEC,
     PROTOCOL_VERSION,
 )
+from .desktop import execute_desktop_operation_async, get_availability_guard
 from .fs_ops import execute_fs_operation, pack_path, unpack_package
 from .protocol import (
     BridgeProtocolError,
@@ -136,6 +137,7 @@ class HostBridge:
         return f"http://{self.api_bind_host}:{self.api_port}"
 
     async def start(self) -> None:
+        get_availability_guard()
         slave_app = web.Application()
         slave_app.router.add_get("/slave", self._slave_handler)
         self._slave_runner = web.AppRunner(slave_app)
@@ -148,6 +150,7 @@ class HostBridge:
         api_app.router.add_get("/api/v1/targets", self._api_targets)
         api_app.router.add_post("/api/v1/targets/{target_id}/shell", self._api_shell)
         api_app.router.add_post("/api/v1/targets/{target_id}/fs/{operation}", self._api_fs)
+        api_app.router.add_post("/api/v1/targets/{target_id}/desktop/{operation}", self._api_desktop)
         self._api_runner = web.AppRunner(api_app)
         await self._api_runner.setup()
         api_site = web.TCPSite(self._api_runner, self.api_bind_host, self.api_port)
@@ -226,6 +229,8 @@ class HostBridge:
             )
         if op.startswith("fs."):
             return execute_fs_operation(op, payload)
+        if op.startswith("desktop."):
+            return await execute_desktop_operation_async(op, payload)
         raise BridgeRemoteError("unsupported_operation", f"Unsupported operation: {op}")
 
     def _log(self, message: str) -> None:
@@ -388,6 +393,24 @@ class HostBridge:
             raise web.HTTPBadGateway(text=str(exc)) from exc
         except FileNotFoundError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
+        except Exception as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+    async def _api_desktop(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        target = request_obj.match_info["target_id"]
+        operation = request_obj.match_info["operation"]
+        body = await _json_body(request_obj)
+        try:
+            result = await self.send_to_target(
+                target,
+                f"desktop.{operation}",
+                body,
+                timeout_sec=body.get("timeout_sec", 120),
+            )
+            return web.json_response(result)
+        except BridgeRemoteError as exc:
+            raise web.HTTPBadGateway(text=str(exc)) from exc
         except Exception as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
 

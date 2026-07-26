@@ -16,6 +16,7 @@ from .constants import (
     HEARTBEAT_INTERVAL_SEC,
     PROTOCOL_VERSION,
 )
+from .desktop import execute_desktop_operation_async, get_availability_guard
 from .fs_ops import execute_fs_operation, pack_path, unpack_package
 from .protocol import (
     BridgeProtocolError,
@@ -74,6 +75,7 @@ class SlaveClient:
         return f"http://{self.api_bind_host}:{self.api_port}"
 
     async def run(self) -> None:
+        get_availability_guard()
         self._stop_event = asyncio.Event()
         await self._start_api()
         try:
@@ -111,6 +113,7 @@ class SlaveClient:
         app.router.add_get("/api/v1/targets", self._api_targets)
         app.router.add_post("/api/v1/targets/{target_id}/shell", self._api_shell)
         app.router.add_post("/api/v1/targets/{target_id}/fs/{operation}", self._api_fs)
+        app.router.add_post("/api/v1/targets/{target_id}/desktop/{operation}", self._api_desktop)
         self._api_runner = web.AppRunner(app)
         await self._api_runner.setup()
         site = web.TCPSite(self._api_runner, self.api_bind_host, self.api_port)
@@ -221,6 +224,8 @@ class SlaveClient:
                 )
             elif envelope.op and envelope.op.startswith("fs."):
                 result = execute_fs_operation(envelope.op, payload)
+            elif envelope.op and envelope.op.startswith("desktop."):
+                result = await execute_desktop_operation_async(envelope.op, payload)
             else:
                 raise RuntimeError(f"不支持的操作：{envelope.op}")
             await ws.send_str(success_response(envelope.id, result).to_json())
@@ -317,6 +322,18 @@ class SlaveClient:
                 result = {"remote": str(remote), "local": unpacked}
             return web.json_response(result)
         raise web.HTTPBadRequest(text=f"Unsupported fs operation: {operation}")
+
+    async def _api_desktop(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        body = await _json_body(request_obj)
+        target = request_obj.match_info["target_id"]
+        operation = request_obj.match_info["operation"]
+        return await self._route_response(
+            target,
+            f"desktop.{operation}",
+            body,
+            body.get("timeout_sec", 120),
+        )
 
     async def _route(self, target: str, op: str, payload: dict[str, Any], timeout_sec: int | float) -> dict[str, Any]:
         return await self.request_host(

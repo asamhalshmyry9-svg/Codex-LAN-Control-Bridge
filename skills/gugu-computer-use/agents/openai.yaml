@@ -1,0 +1,4 @@
+interface:
+  display_name: "GuGu Computer Use"
+  short_description: "通过Codex内网桥查看并控制任意Windows电脑"
+  default_prompt: "Use $gugu-computer-use to inspect and control a Windows PC connected through the Codex LAN Bridge."

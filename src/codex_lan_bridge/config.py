@@ -57,6 +57,7 @@ def load_settings() -> dict:
             "host": {},
             "slave": {},
             "autostart": False,
+            "keep_remote_available": False,
             "skipped_version": None,
         },
     )

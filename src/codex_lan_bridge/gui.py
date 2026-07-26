@@ -49,6 +49,7 @@ from .constants import (
     DISPLAY_NAME,
     GITHUB_REPOSITORY,
 )
+from .desktop import get_availability_guard
 from .qt_runtime import BridgeSignals
 from .runtime import HostRuntime, SlaveRuntime
 from .startup import is_autostart_enabled, set_autostart
@@ -327,6 +328,11 @@ class MainWindow(QMainWindow):
         self.autostart_action.setChecked(is_autostart_enabled())
         self.autostart_action.toggled.connect(self._toggle_autostart)
         settings_menu.addAction(self.autostart_action)
+        self.keep_available_action = QAction("保持远程可用（防自动锁屏和睡眠）", self, checkable=True)
+        self.keep_available_action.setChecked(bool(load_settings().get("keep_remote_available", False)))
+        self.keep_available_action.setToolTip("不阻止手动 Win+L、手动睡眠或关闭显示器")
+        self.keep_available_action.toggled.connect(self._toggle_keep_available)
+        settings_menu.addAction(self.keep_available_action)
         help_menu = self.menuBar().addMenu("关于")
         check_action = QAction("检查更新", self)
         check_action.triggered.connect(lambda: self.check_for_updates(True))
@@ -373,6 +379,17 @@ class MainWindow(QMainWindow):
             self.autostart_action.blockSignals(True)
             self.autostart_action.setChecked(not enabled)
             self.autostart_action.blockSignals(False)
+            QMessageBox.critical(self, "设置失败", str(exc))
+
+    def _toggle_keep_available(self, enabled: bool) -> None:
+        try:
+            get_availability_guard().set_persistent(enabled)
+            state = "已长期启用" if enabled else "已关闭长期保持；Codex 远控时仍会临时启用"
+            self.tray.showMessage(DISPLAY_NAME, state)
+        except Exception as exc:
+            self.keep_available_action.blockSignals(True)
+            self.keep_available_action.setChecked(not enabled)
+            self.keep_available_action.blockSignals(False)
             QMessageBox.critical(self, "设置失败", str(exc))
 
     def start_saved_configuration(self) -> None:
