@@ -273,7 +273,20 @@ class SlaveClient:
     async def _api_targets(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
         try:
-            return web.json_response(await self.request_host("targets", {}, 30))
+            result = await self.request_host("targets", {}, 30)
+            # Older hosts return only the targets list. Preserve rolling compatibility
+            # while still making the local API caller's identity explicit.
+            targets = [
+                item | {"is_current_machine": item.get("client_id") == self.client_id}
+                for item in result.get("targets", [])
+            ]
+            result["targets"] = targets
+            result["request_origin"] = {
+                "client_id": self.client_id,
+                "display_name": self.display_name,
+                "is_bridge_host": False,
+            }
+            return web.json_response(result)
         except BridgeRemoteError as exc:
             raise web.HTTPBadGateway(text=str(exc)) from exc
 

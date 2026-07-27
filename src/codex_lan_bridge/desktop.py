@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from ctypes import wintypes
+from pathlib import PureWindowsPath
 from typing import Any
 
 from .config import load_settings, update_settings
@@ -73,10 +74,27 @@ if os.name == "nt":
     user32.GetWindowDC.restype = wintypes.HDC
     user32.GetWindowDC.argtypes = [wintypes.HWND]
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetDesktopWindow.restype = wintypes.HWND
     user32.OpenInputDesktop.restype = wintypes.HANDLE
     user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.SetThreadExecutionState.restype = wintypes.DWORD
     gdi32.CreateCompatibleDC.restype = wintypes.HDC
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -131,6 +149,7 @@ CAPTUREBLT = 0x40000000
 BI_RGB = 0
 SW_RESTORE = 9
 PW_RENDERFULLCONTENT = 2
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -195,21 +214,28 @@ class AvailabilityGuard:
         ttl = max(30, min(float(ttl_sec), 86_400))
         with self._lock:
             self._leases[owner] = time.monotonic() + ttl
-        self._wake.set()
+        self._wake_and_wait()
         return self.status()
 
     def release(self, owner: str) -> dict[str, Any]:
         with self._lock:
             self._leases.pop(str(owner or "codex").strip() or "codex", None)
-        self._wake.set()
+        self._wake_and_wait()
         return self.status()
 
     def set_persistent(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             self._persistent = bool(enabled)
         update_settings(keep_remote_available=bool(enabled))
-        self._wake.set()
+        self._wake_and_wait()
         return self.status()
+
+    def _wake_and_wait(self) -> None:
+        desired = self._desired()
+        self._wake.set()
+        deadline = time.monotonic() + 2.0
+        while self._active != desired and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     def status(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -222,6 +248,7 @@ class AvailabilityGuard:
             return {
                 "persistent": self._persistent,
                 "temporary": bool(leases),
+                "requested": self._persistent or bool(leases),
                 "active": self._active,
                 "leases": leases,
                 "execution_state_result": self._last_result,
@@ -323,6 +350,23 @@ def _window_class(hwnd: int) -> str:
     return buffer.value
 
 
+def _process_details(pid: int) -> tuple[str | None, str | None]:
+    if pid <= 0:
+        return None, None
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None, None
+    try:
+        capacity = wintypes.DWORD(32_768)
+        buffer = ctypes.create_unicode_buffer(capacity.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(capacity)):
+            return None, None
+        process_path = buffer.value
+        return PureWindowsPath(process_path).name, process_path
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _window_rect(hwnd: int, *, client: bool = False) -> tuple[int, int, int, int]:
     if not user32.IsWindow(hwnd):
         raise DesktopOperationError(f"Window does not exist: {hwnd}")
@@ -357,6 +401,8 @@ def list_windows(payload: dict[str, Any]) -> dict[str, Any]:
     _require_windows()
     title_pattern = str(payload.get("title") or "").strip()
     regex = re.compile(title_pattern, re.IGNORECASE) if title_pattern else None
+    process_pattern = str(payload.get("process") or "").strip()
+    process_regex = re.compile(process_pattern, re.IGNORECASE) if process_pattern else None
     include_hidden = bool(payload.get("include_hidden", False))
     limit = max(1, min(int(payload.get("limit", 256)), 1024))
     foreground = int(user32.GetForegroundWindow() or 0)
@@ -380,12 +426,19 @@ def list_windows(payload: dict[str, Any]) -> dict[str, Any]:
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        process_name, process_path = _process_details(int(pid.value))
+        if process_regex and not any(
+            process_regex.search(value) is not None for value in (process_name, process_path) if value
+        ):
+            return True
         windows.append(
             {
                 "hwnd": int(hwnd),
                 "title": title,
                 "class_name": _window_class(hwnd),
                 "pid": int(pid.value),
+                "process_name": process_name,
+                "process_path": process_path,
                 "visible": visible,
                 "minimized": bool(user32.IsIconic(hwnd)),
                 "foreground": int(hwnd) == foreground,
@@ -488,6 +541,13 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
         "width": image.width(),
         "height": image.height(),
         "source_rect": {"x": x, "y": y, "width": width, "height": height},
+        "coordinate_mapping": {
+            "image_to_source_scale_x": width / image.width(),
+            "image_to_source_scale_y": height / image.height(),
+            "mouse_space": "window-client" if hwnd and client else "virtual-screen",
+            "use_hwnd_for_mouse": bool(hwnd and client),
+        },
+        "client": client,
         "hwnd": hwnd,
         "captured_at": time.time(),
     }
@@ -500,7 +560,7 @@ def activate(payload: dict[str, Any]) -> dict[str, Any]:
         raise DesktopOperationError(f"Window does not exist: {hwnd}")
     user32.ShowWindow(hwnd, SW_RESTORE)
     foreground = int(user32.GetForegroundWindow() or 0)
-    current_thread = int(user32.GetCurrentThreadId())
+    current_thread = int(kernel32.GetCurrentThreadId())
     foreground_thread = int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
     target_thread = int(user32.GetWindowThreadProcessId(hwnd, None))
     attached_foreground = bool(foreground_thread and foreground_thread != current_thread)

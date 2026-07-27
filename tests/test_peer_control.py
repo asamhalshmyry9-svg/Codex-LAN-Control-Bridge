@@ -78,6 +78,11 @@ async def test_slave_local_api_controls_host_self_and_other_slave() -> None:
                     "peer-one",
                     "peer-two",
                 }
+                assert targets["request_origin"]["client_id"] == "peer-one"
+                current = [item for item in targets["targets"] if item["is_current_machine"]]
+                assert [item["client_id"] for item in current] == ["peer-one"]
+                host_target = next(item for item in targets["targets"] if item["client_id"] == "host-node")
+                assert host_target["is_bridge_host"] is True
             for target, marker in (
                 ("host-node", "from-host"),
                 ("peer-one", "from-self"),

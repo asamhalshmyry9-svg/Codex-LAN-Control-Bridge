@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ import aiohttp
 import pytest
 
 from codex_lan_bridge.auth import make_password_record
-from codex_lan_bridge.desktop import AvailabilityGuard, capabilities, screenshot
+from codex_lan_bridge.desktop import AvailabilityGuard, activate, capabilities, list_windows, screenshot
 from codex_lan_bridge.host import HostBridge
 from codex_lan_bridge.slave import SlaveClient
 
@@ -32,6 +33,8 @@ def test_availability_guard_temporary_and_persistent_modes() -> None:
     guard = AvailabilityGuard()
     acquired = guard.acquire("pytest", 60)
     assert acquired["temporary"] is True
+    assert acquired["requested"] is True
+    assert acquired["active"] is True
     assert "pytest" in acquired["leases"]
     persistent = guard.set_persistent(True)
     assert persistent["persistent"] is True
@@ -47,7 +50,30 @@ def test_visible_desktop_screenshot_encodes_image() -> None:
     result = screenshot({"format": "jpeg", "quality": 55, "max_width": 640})
     assert result["mime_type"] == "image/jpeg"
     assert result["width"] <= 640
+    assert result["coordinate_mapping"]["image_to_source_scale_x"] >= 1
+    assert result["coordinate_mapping"]["mouse_space"] == "virtual-screen"
     assert len(base64.b64decode(result["image_b64"])) == result["bytes"]
+
+
+def test_window_listing_includes_process_identity() -> None:
+    result = list_windows({"limit": 256})
+    assert result["windows"]
+    assert all("process_name" in item and "process_path" in item for item in result["windows"])
+    candidate = next((item for item in result["windows"] if item["process_name"]), None)
+    if candidate is None:
+        pytest.skip("no queryable window process is available")
+    filtered = list_windows({"process": f"^{re.escape(candidate['process_name'])}$", "limit": 256})
+    assert filtered["windows"]
+    assert all(item["process_name"].lower() == candidate["process_name"].lower() for item in filtered["windows"])
+
+
+def test_activate_accepts_current_foreground_window() -> None:
+    foreground = list_windows({"limit": 256})["foreground_hwnd"]
+    if not foreground:
+        pytest.skip("no foreground window is available")
+    result = activate({"hwnd": foreground})
+    assert result["hwnd"] == foreground
+    assert "activated" in result
 
 
 async def _wait_for(predicate, timeout: float = 8.0) -> None:

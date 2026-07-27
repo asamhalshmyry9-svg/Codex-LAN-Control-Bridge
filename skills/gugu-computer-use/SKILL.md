@@ -1,61 +1,85 @@
 ---
 name: gugu-computer-use
-description: Control any Windows computer joined to Codex LAN Bridge without relying on the native Computer Use login session. Use when Codex needs to inspect screens, enumerate or activate windows, click, move or scroll the mouse, send keys, type text, keep a target temporarily available during a remote-control plan, or manage the bridge's persistent no-auto-lock/no-auto-sleep setting on the host, self, or any peer.
+description: Control any Windows computer joined to Codex LAN Bridge without relying on native Computer Use. Use when Codex must inspect Windows screens, identify or activate application windows, click, scroll, send keys, type text, keep a target temporarily available, or validate desktop-control support on the bridge host, current machine, or a peer.
 ---
 
 # GuGu Computer Use
 
-Use `scripts/gugu_computer.py` as the only desktop-control entry point. It talks to the target computer through that machine's local Codex LAN Bridge routing graph.
+Use `scripts/gugu_computer.py` as the only desktop-control entry point.
 
 ## Start a control plan
 
-1. Run `targets` and select an explicit target ID. Never rely on `default` when multiple devices are online.
-2. Acquire a temporary availability lease before the first inspection or action:
+1. Run `targets`, then use `request_origin` and `is_current_machine` to identify the machine running Codex. Treat `peer` and `role` as bridge-topology fields; `peer: 本机` means the bridge host, not necessarily the current Codex PC.
+2. Run `identify --target <id>` before the first action. Select the target by `client_id` plus hostname/display name. Do not control the current PC indirectly through another machine or through a remote-desktop window when that PC is itself an online target.
+3. Acquire a named temporary availability lease.
+4. Find the application by process and title, then capture the exact HWND before acting.
 
 ```powershell
+python scripts/gugu_computer.py targets
+python scripts/gugu_computer.py identify --target <id>
 python scripts/gugu_computer.py availability --target <id> acquire --owner <task-id> --ttl 1800
+python scripts/gugu_computer.py windows --target <id> --process "chrome\.exe$" --title "ChatGPT|Chrome"
+python scripts/gugu_computer.py screenshot --target <id> --hwnd <hwnd> --client --out C:\Users\Administrator\.codex\tmp\target.jpg
 ```
 
-3. List matching windows, then capture the target before acting:
+5. Inspect the screenshot. For pointer actions, pass image-pixel coordinates through the generated sidecar instead of calculating source-screen scaling yourself:
 
 ```powershell
-python scripts/gugu_computer.py windows --target <id> --title "Starsector|远行星号"
-python scripts/gugu_computer.py screenshot --target <id> --hwnd <hwnd> --out C:\Users\Administrator\.codex\tmp\target.jpg
+python scripts/gugu_computer.py map-point --screenshot C:\Users\Administrator\.codex\tmp\target.jpg --x <image-x> --y <image-y>
+python scripts/gugu_computer.py mouse --target <id> --action click --from-screenshot C:\Users\Administrator\.codex\tmp\target.jpg --x <image-x> --y <image-y>
 ```
 
-4. Inspect the local screenshot with the image-viewing tool. Use window-relative coordinates by supplying the same `--hwnd`; this survives window movement.
-5. Capture again after any consequential action and verify visible state.
-6. Release the named lease when the plan ends. Desktop actions also renew an automatic 10-minute fail-safe lease, so an interrupted agent does not leave the guard active forever.
+6. Capture again after every consequential action. Re-run `windows` when focus, minimization, title, PID, or HWND may have changed.
+7. Release the named lease when the plan ends.
 
 ```powershell
 python scripts/gugu_computer.py availability --target <id> release --owner <task-id>
 ```
 
-## Desktop commands
+## Identity and window rules
 
-- `targets`: list all routed computers.
+- Trust `request_origin.client_id` and `is_current_machine`, not `peer: 本机`, to identify the current PC.
+- Match applications with `--process` whenever possible. Electron apps and Chrome can share `Chrome_WidgetWin_1`; titles such as `ChatGPT` can also belong to Codex overlays.
+- Verify `process_name`, `process_path`, title, rectangle, minimization, and a captured image before sending input.
+- Prefer direct control of an online target. Treat VNC, RDP, UU Remote, Parsec, and similar windows as viewports, not as the identity of the machine shown inside them.
+
+## Screenshot coordinates
+
+- The screenshot file has a `.json` sidecar containing target ID, HWND, source rectangle, output dimensions, and coordinate mapping.
+- The output image may be downscaled by `--max-width`; image pixels are not source-screen pixels.
+- Use `--hwnd --client` for UI actions. This makes the screenshot and HWND mouse coordinates share the same client-area origin.
+- Use `mouse --from-screenshot` for clicks, movement, and scroll placement. It validates the target and maps image pixels deterministically.
+- For a non-client HWND or full-desktop capture, the mapper converts image pixels to absolute virtual-screen coordinates and omits HWND.
+- File format follows `.jpg`, `.jpeg`, or `.png`. An explicit conflicting `--format` is rejected.
+
+## Commands
+
+- `targets`: list routed machines and annotate the current API caller.
+- `identify --target <id>`: show the current machine and selected target together.
 - `capabilities --target <id>`: inspect desktop availability and virtual-screen bounds.
-- `windows --target <id> [--title <regex>]`: enumerate top-level windows and HWNDs.
-- `screenshot --target <id> --out <path> [--hwnd <n>]`: capture the virtual desktop or a window. Prefer JPEG for bridge latency; use PNG for pixel-sensitive UI.
+- `windows --target <id> [--process <regex>] [--title <regex>]`: enumerate HWNDs with process identity.
+- `screenshot --target <id> --out <path> [--hwnd <n>] [--client]`: capture a desktop or window and write coordinate metadata.
+- `map-point --screenshot <path> --x <n> --y <n>`: preview image-to-input coordinate mapping.
 - `activate --target <id> --hwnd <n>`: restore and foreground a window.
-- `mouse --target <id> --action move|click|double_click|down|up|scroll|hscroll --x <n> --y <n> [--hwnd <n>]`: send pointer input. Coordinates with HWND are client-relative.
-- `key --target <id> --keys "ctrl+shift+s" [--action press|down|up]`: send physical key input suitable for games.
-- `type --target <id> --text <value>`: send Unicode text. Use `key` for game movement or shortcuts.
-- `batch --target <id> --file <json>`: execute up to 64 input actions with bounded pauses in one bridge round trip.
-- `availability --target <id> status|acquire|release|persistent-on|persistent-off`: inspect or control the no-auto-lock/no-auto-sleep guard.
-
-## Availability guard
-
-- Temporary leases and persistent mode prevent idle-triggered locking and sleep by maintaining Windows execution state and the user-idle timer.
-- They do not unlock Windows, do not bypass credentials, and do not block deliberate `Win+L`, Start-menu sleep, or the physical power button.
-- A human may enable persistent mode in the bridge GUI under `设置 → 保持远程可用（防自动锁屏和睡眠）`.
-- Set persistent mode through the bridge only when the user explicitly requests it. Temporary mode is the default for every Codex remote-control plan.
-- The display may be physically switched off. Windows may keep its display output logically active while the guard runs.
+- `mouse`, `key`, `type`: send input; use `--activate` only after verifying the HWND.
+- `batch --target <id> --file <json>`: execute up to 64 bounded actions.
+- `availability --target <id> status|acquire|release|persistent-on|persistent-off`: control the availability guard.
 
 ## Reliability rules
 
-- Treat a locked, logged-out, disconnected, UAC-secure, or sleeping target as unavailable; report that a human must restore an interactive session. Do not attempt credential entry.
-- Prefer foreground/window capture for games. `PrintWindow` can return stale or black pixels for some GPU surfaces; retry with `--screen-copy` after foregrounding the window.
-- Use `batch` for held keys and short timing-sensitive sequences. Always release keys explicitly if an action is interrupted.
-- If a target request returns HTTP 502, rerun `targets`. Retry once only if the same target remains present.
-- Keep persistent applications and games in visible foreground windows. Closing the physical monitor is safe; minimizing or locking Windows can prevent GPU applications from rendering.
+- Treat a locked, logged-out, disconnected, UAC-secure, or sleeping target as unavailable. Do not attempt credential entry.
+- Treat `PrintWindow` output as untrusted until visually checked; retry GPU surfaces with `--screen-copy` after foregrounding.
+- If a target request returns HTTP 502, rerun `targets`; retry once only while the exact target remains online.
+- If `activate` reports `GetCurrentThreadId` missing, the target bridge predates the Win32 activation fix. Stop desktop input on that target and report that its bridge must be updated.
+- A successful API response does not prove the image is current or nonblank. Validate captures visually.
+- Use `batch` for held keys and timing-sensitive sequences, and explicitly release held keys after interruption.
+
+## Availability guard
+
+- `requested` reports whether persistent mode or any lease requests protection; `active` reports whether Windows accepted it.
+- Temporary leases and persistent mode prevent idle locking/sleep without bypassing deliberate lock, sleep, credentials, or the power button.
+- Enable persistent mode only when the user explicitly requests it. Temporary named leases are the default.
+
+## Bridge-wide validation
+
+When asked whether desktop control works on every joined computer, validate every target returned by `targets`: acquire a short lease, run `identify`, `capabilities`, and `windows`, capture and visually inspect a distinct desktop image, then release the lease. Report per-target results; do not infer fleet-wide support from one node.

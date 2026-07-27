@@ -213,11 +213,26 @@ class HostBridge:
             "user": getpass.getuser(),
             "peer": "本机",
             "role": "主机",
+            "is_bridge_host": True,
             "connected_at": 0,
             "last_seen": time.monotonic(),
         }
-        remote = [session.info.to_dict() | {"role": "从机"} for session in self._sessions.values()]
+        remote = [
+            session.info.to_dict() | {"role": "从机", "is_bridge_host": False}
+            for session in self._sessions.values()
+        ]
         return [local, *remote]
+
+    def targets_for_requester(self, client_id: str, display_name: str) -> dict[str, Any]:
+        targets = [item | {"is_current_machine": item["client_id"] == client_id} for item in self.targets()]
+        return {
+            "targets": targets,
+            "request_origin": {
+                "client_id": client_id,
+                "display_name": display_name,
+                "is_bridge_host": client_id == self.host_id,
+            },
+        }
 
     async def _execute_local(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
         if op == "shell":
@@ -343,7 +358,7 @@ class HostBridge:
         try:
             payload = envelope.payload or {}
             if envelope.op == "targets":
-                result = {"targets": self.targets()}
+                result = self.targets_for_requester(session.info.client_id, session.info.display_name)
             else:
                 target = str(payload.get("target") or "default")
                 op = str(payload.get("operation") or "")
@@ -362,7 +377,7 @@ class HostBridge:
 
     async def _api_targets(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
-        return web.json_response({"targets": self.targets()})
+        return web.json_response(self.targets_for_requester(self.host_id, self.display_name))
 
     async def _api_shell(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
