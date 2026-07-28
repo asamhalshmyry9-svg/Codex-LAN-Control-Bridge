@@ -4,13 +4,16 @@ import asyncio
 import getpass
 import socket
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
+from . import __version__
 from .auth import PasswordRecord, new_secret_b64, verify_challenge_response
 from .constants import (
+    BRIDGE_CAPABILITIES,
     DEFAULT_API_BIND_HOST,
     DEFAULT_API_PORT,
     DEFAULT_SLAVE_BIND_HOST,
@@ -27,13 +30,26 @@ from .protocol import (
     error_response,
     event,
     parse_message,
+    remote_error_http_status,
     request,
     success_response,
 )
-from .shell import run_powershell
+from .shell import ShellExecutionManager
 
 LogCallback = Callable[[str], None]
 TargetsCallback = Callable[[list[dict[str, Any]]], None]
+
+
+def _raise_remote_http(exc: BridgeRemoteError) -> None:
+    status = remote_error_http_status(exc.code)
+    exception = {
+        400: web.HTTPBadRequest,
+        403: web.HTTPForbidden,
+        404: web.HTTPNotFound,
+        502: web.HTTPBadGateway,
+        504: web.HTTPGatewayTimeout,
+    }.get(status, web.HTTPUnprocessableEntity)
+    raise exception(text=str(exc)) from exc
 
 
 @dataclass
@@ -45,6 +61,8 @@ class SlaveInfo:
     peer: str
     connected_at: float
     last_seen: float
+    bridge_version: str | None = None
+    capabilities: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -55,6 +73,11 @@ class SlaveSession:
         self.info = info
         self.ws = ws
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.tasks: set[asyncio.Task[None]] = set()
+
+    def track(self, task: asyncio.Task[None]) -> None:
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     async def send_request(
         self,
@@ -90,6 +113,11 @@ class SlaveSession:
             )
 
     async def close(self, reason: str = "closed") -> None:
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for future in list(self.pending.values()):
             if not future.done():
                 future.set_exception(BridgeRemoteError("slave_disconnected", reason))
@@ -127,6 +155,7 @@ class HostBridge:
         self._api_runner: web.AppRunner | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._sessions: dict[str, SlaveSession] = {}
+        self._shell = ShellExecutionManager()
 
     @property
     def slave_url(self) -> str:
@@ -140,7 +169,7 @@ class HostBridge:
         get_availability_guard()
         slave_app = web.Application()
         slave_app.router.add_get("/slave", self._slave_handler)
-        self._slave_runner = web.AppRunner(slave_app)
+        self._slave_runner = web.AppRunner(slave_app, handler_cancellation=True)
         await self._slave_runner.setup()
         slave_site = web.TCPSite(self._slave_runner, self.slave_bind_host, self.slave_port)
         await slave_site.start()
@@ -148,10 +177,15 @@ class HostBridge:
 
         api_app = web.Application()
         api_app.router.add_get("/api/v1/targets", self._api_targets)
+        api_app.router.add_post("/api/v1/targets/{target_id}/shell/start", self._api_shell_start)
+        api_app.router.add_get("/api/v1/targets/{target_id}/shell/{execution_id}", self._api_shell_status)
+        api_app.router.add_post(
+            "/api/v1/targets/{target_id}/shell/{execution_id}/cancel", self._api_shell_cancel
+        )
         api_app.router.add_post("/api/v1/targets/{target_id}/shell", self._api_shell)
         api_app.router.add_post("/api/v1/targets/{target_id}/fs/{operation}", self._api_fs)
         api_app.router.add_post("/api/v1/targets/{target_id}/desktop/{operation}", self._api_desktop)
-        self._api_runner = web.AppRunner(api_app)
+        self._api_runner = web.AppRunner(api_app, handler_cancellation=True)
         await self._api_runner.setup()
         api_site = web.TCPSite(self._api_runner, self.api_bind_host, self.api_port)
         await api_site.start()
@@ -161,6 +195,7 @@ class HostBridge:
         self._log(f"Host bridge started: slave_port={self.slave_port}, api_url={self.api_url}")
 
     async def stop(self) -> None:
+        await self._shell.stop()
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             try:
@@ -203,7 +238,19 @@ class HostBridge:
         target_id = self._normalize_target(target_id)
         if target_id == self.host_id:
             return await self._execute_local(op, payload or {})
-        return await self._resolve_target(target_id).send_request(op, payload or {}, timeout_sec)
+        session = self._resolve_target(target_id)
+        try:
+            return await session.send_request(op, payload or {}, timeout_sec)
+        except (asyncio.CancelledError, BridgeRemoteError):
+            execution_id = str((payload or {}).get("execution_id") or "")
+            if op == "shell" and execution_id:
+                try:
+                    await asyncio.shield(
+                        session.send_request("shell.cancel", {"execution_id": execution_id}, 10)
+                    )
+                except Exception:
+                    pass
+            raise
 
     def targets(self) -> list[dict[str, Any]]:
         local = {
@@ -214,6 +261,8 @@ class HostBridge:
             "peer": "本机",
             "role": "主机",
             "is_bridge_host": True,
+            "bridge_version": __version__,
+            "capabilities": list(BRIDGE_CAPABILITIES),
             "connected_at": 0,
             "last_seen": time.monotonic(),
         }
@@ -223,7 +272,9 @@ class HostBridge:
         ]
         return [local, *remote]
 
-    def targets_for_requester(self, client_id: str, display_name: str) -> dict[str, Any]:
+    def targets_for_requester(
+        self, client_id: str, display_name: str, bridge_version: str | None = None
+    ) -> dict[str, Any]:
         targets = [item | {"is_current_machine": item["client_id"] == client_id} for item in self.targets()]
         return {
             "targets": targets,
@@ -231,17 +282,20 @@ class HostBridge:
                 "client_id": client_id,
                 "display_name": display_name,
                 "is_bridge_host": client_id == self.host_id,
+                "bridge_version": bridge_version or (__version__ if client_id == self.host_id else None),
             },
         }
 
     async def _execute_local(self, op: str, payload: dict[str, Any]) -> dict[str, Any]:
         if op == "shell":
-            return await run_powershell(
-                str(payload.get("command") or ""),
-                cwd=payload.get("cwd"),
-                timeout_sec=payload.get("timeout_sec") or 60,
-                env=payload.get("env"),
-            )
+            started = await self._shell.start(payload)
+            return await self._shell.wait(str(started["execution_id"]))
+        if op == "shell.start":
+            return await self._shell.start(payload)
+        if op == "shell.status":
+            return self._shell.status(str(payload.get("execution_id") or ""))
+        if op == "shell.cancel":
+            return await self._shell.cancel(str(payload.get("execution_id") or ""))
         if op.startswith("fs."):
             return execute_fs_operation(op, payload)
         if op.startswith("desktop."):
@@ -312,6 +366,8 @@ class HostBridge:
                 peer=peer,
                 connected_at=now,
                 last_seen=now,
+                bridge_version=str(payload.get("bridge_version") or "") or None,
+                capabilities=[str(item) for item in payload.get("capabilities") or []],
             )
             old = self._sessions.get(client_id)
             if old is not None:
@@ -333,7 +389,7 @@ class HostBridge:
                 if envelope.type == "response":
                     session.resolve_response(envelope)
                 elif envelope.type == "request" and envelope.op in {"route", "targets"}:
-                    asyncio.create_task(self._handle_peer_request(session, envelope))
+                    session.track(asyncio.create_task(self._handle_peer_request(session, envelope)))
                 elif envelope.type == "event" and envelope.op == "heartbeat":
                     session.info.last_seen = time.monotonic()
                     await ws.send_str(event("heartbeat_ack", {}).to_json())
@@ -358,7 +414,11 @@ class HostBridge:
         try:
             payload = envelope.payload or {}
             if envelope.op == "targets":
-                result = self.targets_for_requester(session.info.client_id, session.info.display_name)
+                result = self.targets_for_requester(
+                    session.info.client_id,
+                    session.info.display_name,
+                    session.info.bridge_version,
+                )
             else:
                 target = str(payload.get("target") or "default")
                 op = str(payload.get("operation") or "")
@@ -377,24 +437,58 @@ class HostBridge:
 
     async def _api_targets(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
-        return web.json_response(self.targets_for_requester(self.host_id, self.display_name))
+        return web.json_response(self.targets_for_requester(self.host_id, self.display_name, __version__))
 
     async def _api_shell(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
         target = request_obj.match_info["target_id"]
         body = await _json_body(request_obj)
         timeout_sec = body.get("timeout_sec", 120)
-        payload = {
-            "command": body.get("command"),
-            "cwd": body.get("cwd"),
-            "timeout_sec": body.get("timeout_sec"),
-            "env": body.get("env"),
-        }
+        payload = dict(body)
+        payload.setdefault("execution_id", request_obj.headers.get("X-Execution-Id") or uuid.uuid4().hex)
         try:
             result = await self.send_to_target(target, "shell", payload, timeout_sec=timeout_sec)
             return web.json_response(result)
         except BridgeRemoteError as exc:
-            raise web.HTTPBadGateway(text=str(exc)) from exc
+            _raise_remote_http(exc)
+
+    async def _api_shell_start(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        target = request_obj.match_info["target_id"]
+        body = await _json_body(request_obj)
+        try:
+            result = await self.send_to_target(target, "shell.start", body, timeout_sec=15)
+            return web.json_response(result, status=202)
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
+
+    async def _api_shell_status(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        target = request_obj.match_info["target_id"]
+        execution_id = request_obj.match_info["execution_id"]
+        try:
+            result = await self.send_to_target(
+                target, "shell.status", {"execution_id": execution_id}, timeout_sec=15
+            )
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
+
+    async def _api_shell_cancel(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        target = request_obj.match_info["target_id"]
+        execution_id = request_obj.match_info["execution_id"]
+        try:
+            result = await self.send_to_target(
+                target, "shell.cancel", {"execution_id": execution_id}, timeout_sec=15
+            )
+            return web.json_response(result)
+        except KeyError as exc:
+            raise web.HTTPNotFound(text=str(exc)) from exc
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
 
     async def _api_fs(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
@@ -405,7 +499,7 @@ class HostBridge:
             result = await self._dispatch_fs_api(target, operation, body)
             return web.json_response(result)
         except BridgeRemoteError as exc:
-            raise web.HTTPBadGateway(text=str(exc)) from exc
+            _raise_remote_http(exc)
         except FileNotFoundError as exc:
             raise web.HTTPNotFound(text=str(exc)) from exc
         except Exception as exc:
@@ -425,7 +519,7 @@ class HostBridge:
             )
             return web.json_response(result)
         except BridgeRemoteError as exc:
-            raise web.HTTPBadGateway(text=str(exc)) from exc
+            _raise_remote_http(exc)
         except Exception as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
 

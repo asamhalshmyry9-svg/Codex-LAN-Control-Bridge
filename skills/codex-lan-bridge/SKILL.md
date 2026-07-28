@@ -1,50 +1,76 @@
 ---
 name: codex-lan-bridge
-description: Control any joined Windows PC through the local Codex LAN bridge. Use when the bridge GUI or tray app is running and you need to list host and peer targets, run PowerShell on any device, inspect or edit remote files, transfer folders and logs, or synchronize files during Windows LAN work.
+description: Control any joined Windows PC through the local Codex LAN bridge. Use when the bridge GUI or tray app is running and you need to list host and peer targets, run bounded PowerShell jobs, inspect or edit remote files, transfer folders and logs, or synchronize files during Windows LAN work.
 ---
 
 # Codex LAN Bridge
 
-Use this skill for Windows LAN sessions where every joined device can control the host, itself, and other joined devices through its local Codex LAN Bridge API.
+Use this Skill for authenticated Windows LAN sessions where each joined device can control the host, itself, and other joined devices through its local bridge API.
 
-## Workflow
+## Required Workflow
 
-1. Start the host GUI on the control machine and set the host password.
-2. Start the slave GUI on each joined machine and connect it with the host IP, port, and password.
-3. Install and use the bundled CLI on any joined device; it talks to that device's local API.
-4. Run `targets`, then use explicit target IDs whenever multiple devices are online.
+1. Run `targets` before target-scoped work.
+2. Use the exact target ID when more than one device is online.
+3. Check that the selected target reports `shell_jobs_v1` before running expensive, recursive, or retry-sensitive PowerShell.
+4. Give every PowerShell call an explicit bridge `--timeout` based on the expected work.
+5. When invoking the CLI through another command runner, set that runner's timeout to at least the bridge timeout plus 20 seconds.
+6. Record the `bridge execution_id=...` line emitted when a managed shell starts.
+7. If the caller times out or is interrupted, use `ps-status` with that execution ID. Do not retry until the old execution is terminal and its cleanup is verified. Use `ps-cancel` when it is still running.
 
 ## Commands
 
-Run the bundled client from `skills/codex-lan-bridge/scripts/bridge_client.py`.
+Run `skills/codex-lan-bridge/scripts/bridge_client.py`.
 
-- `targets`: list the host and all online peers.
-- `ps --target <id> --command "<powershell>"`: execute a PowerShell command.
-- `ps64 --target <id> --command "<script>"`: encode a PowerShell script before remote execution.
-- `ps-file --target <id> --script <local.ps1>`: execute a local PowerShell script on the slave without local shell quoting problems.
-- `ps-stdin --target <id>`: read a PowerShell script from stdin and execute it remotely.
-- `ls --target <id> --path <remote-path>`: list a remote directory.
-- `read --target <id> --path <remote-path>`: read a remote file.
-- `write --target <id> --path <remote-path> --text <value>`: write a remote file.
-- `delete --target <id> --path <remote-path> [--recursive]`: delete a remote file or folder.
-- `push --target <id> --local <local-path> --remote <remote-path>`: send a local file or folder to a slave.
-- `pull --target <id> --remote <remote-path> --local <local-path> [--chunk-size 1m] [--resume]`: fetch a remote file or folder to the host; files are pulled in chunks.
-- `grep --target <id> --path <remote-log> --pattern <regex> --last 300 --line-number`: filter a remote file on the slave and return only matching lines.
-- `tail --target <id> --path <remote-log> --lines 500`: return the remote file tail.
-- `log-slice --target <id> --path <remote-log> --since-pattern <regex> --pattern <regex>`: filter a later slice of a remote log.
-- `profile set <name> --target <id> --root <remote-root> --log <relative-or-absolute-log> --mod <relative-or-absolute-mod>`: store a repeated target/path profile.
-- `logs --profile <name> --pattern <regex> --last 300 --line-number --local-out <path>`: query a profile log with bounded output.
-- `sync-dir --target <id> --local <local-dir> --remote <remote-dir> --verify`: push a directory and compare version, file count, total bytes, jar SHA256, and BOM status.
-- `sync-mod --profile <name> --local <local-mod-dir> --verify`: sync a mod directory to the profile mod path and verify it.
-- `self-update --target <id> --url <release-zip-url> --install-dir <remote-CodexLanBridge-dir> --sha256 <hash> [--keep-backup]`: start a hidden remote updater that downloads, verifies, replaces, and restarts the slave bridge.
+- `targets`: list the host and all online peers, versions, and capabilities.
+- `ps --target <id> --timeout <sec> --command <powershell>`: execute a bounded PowerShell command.
+- `ps64 --target <id> --timeout <sec> --command <script>`: execute a complex script without local shell expansion.
+- `ps-file --target <id> --timeout <sec> --script <local.ps1>`: execute a UTF-8 script file.
+- `ps-stdin --target <id> --timeout <sec>`: execute script text read from stdin.
+- `ps-status --target <id> --execution-id <id>`: query `starting`, `running`, `completed`, `timed_out`, `cancelled`, `failed`, or `cleanup_failed` state.
+- `ps-cancel --target <id> --execution-id <id>`: cancel a managed shell job and its descendants.
+- `ls`, `read`, `write`, `delete`: perform remote filesystem operations.
+- `push`, `pull`: transfer files or directories; large files use verified chunks.
+- `grep`, `tail`, `log-slice`, `logs`: retrieve bounded diagnostic text.
+- `sync-dir`, `sync-mod`: synchronize and verify application content.
+- `profile set|show|list`: store repeated target and path mappings.
 
-The client reads `CODEX_LAN_BRIDGE_URL` and `CODEX_LAN_BRIDGE_TOKEN` first. If those are unset, it reads `%APPDATA%\CodexLanBridge\skill_config.json`.
+The client reads `CODEX_LAN_BRIDGE_URL` and `CODEX_LAN_BRIDGE_TOKEN` first, then `%APPDATA%\CodexLanBridge\skill_config.json`.
 
-## Notes
+## Managed Shell Lifecycle
 
-- The bridge is Windows-only.
-- The local Skill API runs on `127.0.0.1`.
-- The bridge coordinator routes authenticated requests without per-device ACLs; every joined device is treated as user-authorized.
-- Prefer `ps-file`, `ps-stdin`, or `ps64` over `ps --command` for scripts containing `$`, `$_`, pipes, braces, or nested quotes.
-- Prefer `grep`, `tail`, `log-slice`, or `logs` over pulling an entire large log when only diagnostic lines are needed.
-- Prefer `self-update` for bridge upgrades. Use `--keep-backup` on machines where rollback is needed; omit it when the old slave install should be deleted after the new bridge starts.
+- Bridge v1.2.0 and later run each shell in a Windows Job Object. The job owns the root process and every descendant.
+- A shell job has a wall-clock timeout, a default 2 GiB aggregate memory limit, a 64-process limit, and a 16 MiB captured-output limit. Raise a limit only for a concrete, reviewed need.
+- Timeout, cancellation, HTTP disconnect, peer disconnect, bridge shutdown, parent-process exit, and execution failure all trigger bounded tree cleanup.
+- Ordinary shell jobs are never detached. Children cannot outlive the remote call. Long-lived services require an explicit user-managed, visible launch workflow outside ordinary bridge shell execution.
+- `ps-file`, `ps-stdin`, and `ps64` submit script text directly to the managed PowerShell process. They must not create a second wrapper PowerShell.
+- Targets without `shell_jobs_v1` use a legacy compatibility path that cannot query or cancel execution reliably. Limit legacy use to short diagnostics, never retry after an ambiguous timeout, and upgrade the target through the human-operated GUI before high-risk work.
+
+## Script Design Rules
+
+- Treat recursive scans as untrusted workloads. Stream counters and byte totals instead of materializing an entire tree.
+- Do not use `$items = @(Get-ChildItem -Recurse ...)`, full-tree sorting, or full-tree hashing unless the directory is already proven small and bounded.
+- Add explicit path scope, file-count or depth limits, and progress output for large scans.
+- Prefer native `fs` operations, `grep`, `tail`, or `log-slice` when they cover the task.
+- A local tool timeout means only that the caller stopped waiting. Always query the execution ID before retrying.
+- Never start a second copy of a timed-out operation until the first reports a terminal state and `cleanup.verified=true`.
+
+## Transfer Reliability
+
+- Treat the default 16 MiB push threshold as a switch, not a guarantee. After a smaller request stalls, retry with `--chunk-threshold 1m --chunk-size 1m` and require remote size and SHA-256 to match.
+- For many small files, create a stable ZIP or TAR archive, hash it, transfer it in chunks, verify it, and extract into staging before touching a live destination.
+- For a live log, first create a stable target-side snapshot, then pull it and require `hash_match=true`.
+- Prefer filtered or tailed log reads over transferring a complete large log.
+
+## Failure Handling
+
+- On HTTP 502, rerun `targets`. If the target disappeared, preserve work as pending. If it remains, retry only a read-only probe once, then inspect host GUI, route, token, and target status.
+- On shell timeout, report the execution ID, terminal state, root PID, cleanup method, cleanup verification, and configured limits.
+- On `cleanup_failed` or `cleanup.verified=false`, stop retries and perform a target process audit before any further shell work.
+- Keep command output bounded. Use files or filtered reads for large results.
+
+## Bridge Release Boundary
+
+- Never update, replace, move, delete, restart, or self-update the LAN bridge through the running bridge, remote PowerShell, file transfer, or a bridge-launched updater.
+- Bridge releases are built, hashed, and published to the official GitHub repository. A human performs each machine's update through the GUI's built-in update flow.
+- Update one machine at a time. Verify version, configuration retention, process state, connectivity, and rollback availability before updating the next machine.
+- Keep protocol envelope compatibility during rolling updates. New optional operations must be capability-gated.

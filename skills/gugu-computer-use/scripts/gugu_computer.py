@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import socket
 import sys
+import tempfile
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
@@ -131,6 +134,58 @@ def _validate_image(data: bytes, image_format: str) -> None:
         raise ValueError(f"Bridge returned bytes that do not match {image_format}")
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _validate_image_binding(image_path: Path, metadata: dict) -> None:
+    expected = str(metadata.get("image_sha256") or "")
+    if not expected:
+        raise ValueError("Screenshot metadata is missing image_sha256; capture again")
+    if not image_path.exists():
+        raise ValueError(f"Screenshot file no longer exists: {image_path}")
+    actual = _sha256(image_path.read_bytes())
+    if actual != expected:
+        raise ValueError("Screenshot file does not match its metadata; capture again")
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validate_capture_consistency(result: dict, client: bool) -> None:
+    window = result.get("window")
+    if not isinstance(window, dict):
+        raise ValueError("Screenshot window disappeared before identity could be verified")
+    source = result.get("source_rect")
+    if client and window.get("client_rect"):
+        if not _rect_equal(source, window["client_rect"]):
+            raise ValueError("Screenshot client geometry does not match the captured window")
+    elif client:
+        outer = window.get("rect") or {}
+        if not source or not outer:
+            raise ValueError("Screenshot geometry is incomplete")
+        source_right = int(source.get("x", 0)) + int(source.get("width", 0))
+        source_bottom = int(source.get("y", 0)) + int(source.get("height", 0))
+        outer_right = int(outer.get("x", 0)) + int(outer.get("width", 0))
+        outer_bottom = int(outer.get("y", 0)) + int(outer.get("height", 0))
+        if not (
+            int(outer.get("x", 0)) <= int(source.get("x", 0)) <= source_right <= outer_right
+            and int(outer.get("y", 0)) <= int(source.get("y", 0)) <= source_bottom <= outer_bottom
+        ):
+            raise ValueError("Screenshot client geometry is outside the captured window")
+    elif not _rect_equal(source, window.get("rect")):
+        raise ValueError("Screenshot geometry does not match the captured window")
+
+
 def _metadata_path(image_path: Path, override: str | None = None) -> Path:
     if override:
         return Path(override).expanduser().resolve()
@@ -155,6 +210,50 @@ def _map_image_point(metadata: dict, x: int, y: int) -> dict:
         "x": int(source.get("x") or 0) + mapped_x,
         "y": int(source.get("y") or 0) + mapped_y,
         "space": "virtual-screen",
+    }
+
+
+def _validate_screenshot_age(metadata: dict, max_age: float, allow_stale: bool) -> None:
+    captured_at = float(metadata.get("captured_at") or 0)
+    if captured_at <= 0:
+        raise ValueError("Screenshot metadata is missing captured_at")
+    age = max(0.0, time.time() - captured_at)
+    if not allow_stale and max_age > 0 and age > max_age:
+        raise ValueError(f"Screenshot is stale ({age:.1f}s > {max_age:.1f}s); capture again")
+
+
+def _rect_equal(left: dict | None, right: dict | None) -> bool:
+    keys = ("x", "y", "width", "height")
+    return bool(left and right) and all(int(left.get(key, 0)) == int(right.get(key, 0)) for key in keys)
+
+
+def _validate_live_screenshot_context(args: argparse.Namespace, metadata: dict) -> None:
+    hwnd = metadata.get("hwnd")
+    if hwnd:
+        windows = _post(args, "windows", {"include_hidden": True, "limit": 1024}).get("windows", [])
+        current = next((item for item in windows if int(item.get("hwnd") or 0) == int(hwnd)), None)
+        if current is None:
+            raise ValueError(f"Screenshot window no longer exists: {hwnd}")
+        expected = metadata.get("window") or {}
+        if expected.get("pid") and int(expected["pid"]) != int(current.get("pid") or 0):
+            raise ValueError("Screenshot window identity changed; capture again")
+        if expected.get("process_path") and expected["process_path"] != current.get("process_path"):
+            raise ValueError("Screenshot window process changed; capture again")
+        if expected.get("rect") and not _rect_equal(expected["rect"], current.get("rect")):
+            raise ValueError("Screenshot window geometry changed; capture again")
+        return
+    virtual_screen = _post(args, "capabilities", {}).get("virtual_screen")
+    if not _rect_equal(metadata.get("source_rect"), virtual_screen):
+        raise ValueError("Virtual screen geometry changed; capture again")
+
+
+def _screenshot_guard(metadata: dict) -> dict:
+    return {
+        "captured_at": metadata.get("captured_at"),
+        "source_rect": metadata.get("source_rect"),
+        "client": bool(metadata.get("client")),
+        "hwnd": metadata.get("hwnd"),
+        "window": metadata.get("window"),
     }
 
 
@@ -188,21 +287,33 @@ def cmd_screenshot(args: argparse.Namespace) -> None:
     image_format = _image_format(destination, args.format)
     payload = _window_payload(args) | {"client": args.client, "print_window": not args.screen_copy, "format": image_format, "quality": args.quality, "max_width": args.max_width}
     result = _post(args, "screenshot", payload)
-    encoded = result.pop("image_b64")
+    encoded = result.pop("image_b64", None)
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("Bridge screenshot response is missing image_b64")
     data = base64.b64decode(encoded)
     _validate_image(data, image_format)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(data)
+    if args.hwnd and not result.get("window"):
+        windows = _post(args, "windows", {"include_hidden": True, "limit": 1024}).get("windows", [])
+        result["window"] = next(
+            (item for item in windows if int(item.get("hwnd") or 0) == int(args.hwnd)),
+            None,
+        )
+    if args.hwnd:
+        _validate_capture_consistency(result, args.client)
     metadata = result | {
         "target": args.target,
         "client": args.client,
         "format": image_format,
+        "image_sha256": _sha256(data),
         "local_path": str(destination),
     }
+    _atomic_write(destination, data)
     if not args.no_metadata:
         metadata_path = _metadata_path(destination, args.metadata_out)
-        metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write(
+            metadata_path,
+            (json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        )
         result["metadata_path"] = str(metadata_path)
     result["local_path"] = str(destination)
     _print(result)
@@ -218,6 +329,8 @@ def cmd_activate(args: argparse.Namespace) -> None:
 
 
 def cmd_mouse(args: argparse.Namespace) -> None:
+    if not args.from_screenshot and args.hwnd is None and not args.allow_absolute:
+        raise ValueError("Raw virtual-screen mouse input requires --allow-absolute or --from-screenshot")
     payload = _window_payload(args) | {"action": args.action, "button": args.button}
     if args.from_screenshot:
         payload.pop("hwnd", None)
@@ -226,8 +339,12 @@ def cmd_mouse(args: argparse.Namespace) -> None:
             raise ValueError("Screenshot metadata target does not match --target")
         if args.x is None or args.y is None:
             raise ValueError("--from-screenshot requires --x and --y in image pixels")
+        _validate_image_binding(Path(args.from_screenshot).expanduser().resolve(), metadata)
+        _validate_screenshot_age(metadata, args.max_screenshot_age, args.allow_stale_screenshot)
+        _validate_live_screenshot_context(args, metadata)
         mapped = _map_image_point(metadata, args.x, args.y)
         payload.update({key: value for key, value in mapped.items() if key in {"x", "y", "hwnd"}})
+        payload["screenshot_guard"] = _screenshot_guard(metadata)
     for name in ("x", "y", "delta", "count"):
         value = getattr(args, name)
         if value is not None and not (args.from_screenshot and name in {"x", "y"}):
@@ -238,6 +355,8 @@ def cmd_mouse(args: argparse.Namespace) -> None:
 
 
 def cmd_key(args: argparse.Namespace) -> None:
+    if args.hwnd is None and not args.allow_foreground:
+        raise ValueError("Untargeted key input requires --allow-foreground")
     payload = _window_payload(args) | {"keys": args.keys, "action": args.action, "repeat": args.repeat}
     if args.activate:
         payload["activate"] = True
@@ -245,6 +364,8 @@ def cmd_key(args: argparse.Namespace) -> None:
 
 
 def cmd_type(args: argparse.Namespace) -> None:
+    if args.hwnd is None and not args.allow_foreground:
+        raise ValueError("Untargeted text input requires --allow-foreground")
     text = Path(args.text_file).read_text(encoding="utf-8") if args.text_file else args.text
     payload = _window_payload(args) | {"text": text or "", "interval_ms": args.interval_ms}
     if args.activate:
@@ -284,9 +405,9 @@ def build_parser() -> argparse.ArgumentParser:
     screenshot = sub.add_parser("screenshot"); _target(screenshot); screenshot.add_argument("--out", required=True); screenshot.add_argument("--hwnd", type=int); screenshot.add_argument("--client", action="store_true"); screenshot.add_argument("--screen-copy", action="store_true"); screenshot.add_argument("--format", choices=["auto", "jpeg", "jpg", "png"], default="auto"); screenshot.add_argument("--quality", type=int, default=78); screenshot.add_argument("--max-width", type=int, default=1920); screenshot.add_argument("--metadata-out"); screenshot.add_argument("--no-metadata", action="store_true"); screenshot.set_defaults(handler=cmd_screenshot)
     map_point = sub.add_parser("map-point"); map_point.add_argument("--screenshot", required=True); map_point.add_argument("--metadata"); map_point.add_argument("--x", type=int, required=True); map_point.add_argument("--y", type=int, required=True); map_point.set_defaults(handler=cmd_map_point)
     activate = sub.add_parser("activate"); _target(activate); activate.add_argument("--hwnd", type=int, required=True); activate.set_defaults(handler=cmd_activate)
-    mouse = sub.add_parser("mouse"); _target(mouse); mouse.add_argument("--action", choices=["move", "click", "double_click", "down", "up", "scroll", "hscroll"], required=True); mouse.add_argument("--button", choices=["left", "right", "middle"], default="left"); mouse.add_argument("--x", type=int); mouse.add_argument("--y", type=int); mouse.add_argument("--hwnd", type=int); mouse.add_argument("--delta", type=int); mouse.add_argument("--count", type=int); mouse.add_argument("--activate", action="store_true"); mouse.add_argument("--from-screenshot"); mouse.add_argument("--metadata"); mouse.set_defaults(handler=cmd_mouse)
-    key = sub.add_parser("key"); _target(key); key.add_argument("--keys", required=True); key.add_argument("--action", choices=["press", "down", "up"], default="press"); key.add_argument("--repeat", type=int, default=1); key.add_argument("--hwnd", type=int); key.add_argument("--activate", action="store_true"); key.set_defaults(handler=cmd_key)
-    text = sub.add_parser("type"); _target(text); source = text.add_mutually_exclusive_group(required=True); source.add_argument("--text"); source.add_argument("--text-file"); text.add_argument("--interval-ms", type=int, default=0); text.add_argument("--hwnd", type=int); text.add_argument("--activate", action="store_true"); text.set_defaults(handler=cmd_type)
+    mouse = sub.add_parser("mouse"); _target(mouse); mouse.add_argument("--action", choices=["move", "click", "double_click", "down", "up", "scroll", "hscroll"], required=True); mouse.add_argument("--button", choices=["left", "right", "middle"], default="left"); mouse.add_argument("--x", type=int); mouse.add_argument("--y", type=int); mouse.add_argument("--hwnd", type=int); mouse.add_argument("--delta", type=int); mouse.add_argument("--count", type=int); mouse.add_argument("--activate", action="store_true"); mouse.add_argument("--from-screenshot"); mouse.add_argument("--metadata"); mouse.add_argument("--max-screenshot-age", type=float, default=30.0); mouse.add_argument("--allow-stale-screenshot", action="store_true"); mouse.add_argument("--allow-absolute", action="store_true"); mouse.set_defaults(handler=cmd_mouse)
+    key = sub.add_parser("key"); _target(key); key.add_argument("--keys", required=True); key.add_argument("--action", choices=["press", "down", "up"], default="press"); key.add_argument("--repeat", type=int, default=1); key.add_argument("--hwnd", type=int); key.add_argument("--activate", action="store_true"); key.add_argument("--allow-foreground", action="store_true"); key.set_defaults(handler=cmd_key)
+    text = sub.add_parser("type"); _target(text); source = text.add_mutually_exclusive_group(required=True); source.add_argument("--text"); source.add_argument("--text-file"); text.add_argument("--interval-ms", type=int, default=0); text.add_argument("--hwnd", type=int); text.add_argument("--activate", action="store_true"); text.add_argument("--allow-foreground", action="store_true"); text.set_defaults(handler=cmd_type)
     batch = sub.add_parser("batch"); _target(batch); batch.add_argument("--file", required=True); batch.set_defaults(handler=cmd_batch)
     availability = sub.add_parser("availability"); _target(availability); availability.add_argument("availability_action", choices=["status", "acquire", "release", "persistent-on", "persistent-off"]); availability.add_argument("--owner", default="codex"); availability.add_argument("--ttl", type=int, default=1800); availability.set_defaults(handler=cmd_availability)
     return parser

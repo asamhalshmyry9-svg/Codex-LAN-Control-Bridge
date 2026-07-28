@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
-from argparse import Namespace
 from pathlib import Path
+from urllib.error import HTTPError
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "codex-lan-bridge" / "scripts" / "bridge_client.py"
@@ -92,27 +93,32 @@ def test_help_lists_log_and_sync_commands() -> None:
     assert "ps-file" in result.stdout
     assert "grep" in result.stdout
     assert "sync-dir" in result.stdout
-    assert "self-update" in result.stdout
+    assert "ps-status" in result.stdout
+    assert "ps-cancel" in result.stdout
+    assert "self-update" not in result.stdout
 
 
-def test_self_update_launcher_runs_hidden() -> None:
+def test_old_target_falls_back_only_for_unsupported_managed_shell(monkeypatch, capsys) -> None:
     module = _load_module()
-    script = module._remote_launcher_script(
-        Namespace(
-            url="http://192.168.1.2:8769/CodexLanBridge.zip",
-            install_dir="D:\\Codex控制桥\\CodexLanBridge",
-            sha256="abc123",
-            backup_dir="",
-            keep_backup=False,
-            no_start=False,
-            delay_seconds=3,
-        )
+    calls: list[tuple[str, dict]] = []
+
+    def fake_post(_config, _target, suffix, payload, **_kwargs):
+        calls.append((suffix, payload))
+        if suffix == "shell/start":
+            body = "RuntimeError: 不支持的操作：shell.start".encode("utf-8")
+            raise HTTPError("http://bridge", 422, "unsupported", {}, io.BytesIO(body))
+        return {"exit_code": 0, "stdout": "legacy", "timed_out": False}
+
+    monkeypatch.setattr(module, "_api_post", fake_post)
+    result = module._run_managed_shell(
+        {"api_url": "http://bridge", "token": "token"},
+        "old-target",
+        {"script_b64": module._utf16_b64("Write-Output legacy")},
+        timeout=10,
+        legacy_command=module._encoded_powershell_invocation("Write-Output legacy"),
     )
 
-    assert "Start-Process -FilePath 'powershell.exe'" in script
-    assert "-WindowStyle Hidden" in script
-    assert "-RedirectStandardError" in script
-    assert "CodexLanBridge.exe" in script
-    assert "abc123" in script
-    assert "-InstallDirB64" in script
-    assert "D:\\Codex控制桥\\CodexLanBridge" not in script
+    assert result["stdout"] == "legacy"
+    assert [suffix for suffix, _payload in calls] == ["shell/start", "shell"]
+    assert "script_b64" not in calls[-1][1]
+    assert "cannot report status or cancel safely" in capsys.readouterr().err

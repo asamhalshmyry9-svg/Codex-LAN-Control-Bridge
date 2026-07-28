@@ -9,6 +9,7 @@ DEFAULT_API_PORT = 8876
 # 1.0 and 1.1 nodes can coexist during GUI-driven rolling updates.
 PROTOCOL_VERSION = 2
 DEFAULT_COMMAND_TIMEOUT_SEC = 60
+BRIDGE_CAPABILITIES = ("shell_jobs_v1",)
 HEARTBEAT_INTERVAL_SEC = 10
 HEARTBEAT_TIMEOUT_SEC = 30
 GITHUB_REPOSITORY = "asamhalshmyry9-svg/Codex-LAN-Control-Bridge"

@@ -11,6 +11,7 @@ from ctypes import wintypes
 from pathlib import PureWindowsPath
 from typing import Any
 
+from . import __version__
 from .config import load_settings, update_settings
 
 
@@ -82,6 +83,12 @@ if os.name == "nt":
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
     user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindowAsync.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.SetActiveWindow.argtypes = [wintypes.HWND]
+    user32.SetActiveWindow.restype = wintypes.HWND
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -384,11 +391,40 @@ def _window_rect(hwnd: int, *, client: bool = False) -> tuple[int, int, int, int
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
+def _window_info(hwnd: int) -> dict[str, Any]:
+    if not hwnd or not user32.IsWindow(hwnd):
+        raise DesktopOperationError(f"Window does not exist: {hwnd}")
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process_name, process_path = _process_details(int(pid.value))
+    x, y, width, height = _window_rect(hwnd)
+    client_x, client_y, client_width, client_height = _window_rect(hwnd, client=True)
+    return {
+        "hwnd": int(hwnd),
+        "title": _window_text(hwnd),
+        "class_name": _window_class(hwnd),
+        "pid": int(pid.value),
+        "process_name": process_name,
+        "process_path": process_path,
+        "visible": bool(user32.IsWindowVisible(hwnd)),
+        "minimized": bool(user32.IsIconic(hwnd)),
+        "foreground": int(hwnd) == int(user32.GetForegroundWindow() or 0),
+        "rect": {"x": x, "y": y, "width": width, "height": height},
+        "client_rect": {
+            "x": client_x,
+            "y": client_y,
+            "width": client_width,
+            "height": client_height,
+        },
+    }
+
+
 def capabilities() -> dict[str, Any]:
     _require_windows()
     x, y, width, height = _virtual_bounds()
     return {
         "platform": "windows",
+        "bridge_version": __version__,
         "interactive_desktop": _input_desktop_available(),
         "virtual_screen": {"x": x, "y": y, "width": width, "height": height},
         "operations": ["availability", "capabilities", "windows", "screenshot", "activate", "mouse", "key", "type", "batch"],
@@ -419,32 +455,20 @@ def list_windows(payload: dict[str, Any]) -> dict[str, Any]:
         if not title or (regex and regex.search(title) is None):
             return True
         try:
-            x, y, width, height = _window_rect(hwnd)
+            info = _window_info(hwnd)
         except DesktopOperationError:
             return True
+        rect = info["rect"]
+        width, height = rect["width"], rect["height"]
         if width <= 0 or height <= 0:
             return True
-        pid = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        process_name, process_path = _process_details(int(pid.value))
         if process_regex and not any(
-            process_regex.search(value) is not None for value in (process_name, process_path) if value
+            process_regex.search(value) is not None
+            for value in (info["process_name"], info["process_path"])
+            if value
         ):
             return True
-        windows.append(
-            {
-                "hwnd": int(hwnd),
-                "title": title,
-                "class_name": _window_class(hwnd),
-                "pid": int(pid.value),
-                "process_name": process_name,
-                "process_path": process_path,
-                "visible": visible,
-                "minimized": bool(user32.IsIconic(hwnd)),
-                "foreground": int(hwnd) == foreground,
-                "rect": {"x": x, "y": y, "width": width, "height": height},
-            }
-        )
+        windows.append(info)
         return True
 
     callback = callback_type(visit)
@@ -499,6 +523,7 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
     hwnd_value = payload.get("hwnd")
     hwnd = int(hwnd_value) if hwnd_value not in (None, "") else None
     client = bool(payload.get("client", False))
+    window = _window_info(hwnd) if hwnd else None
     if hwnd:
         x, y, width, height = _window_rect(hwnd, client=client)
     else:
@@ -509,7 +534,12 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
         y = int(region.get("y", y))
         width = int(region.get("width", width))
         height = int(region.get("height", height))
-    raw = _capture_bgra(x, y, width, height, hwnd, bool(payload.get("print_window", bool(hwnd))))
+    requested_print_window = bool(payload.get("print_window", bool(hwnd)))
+    # PrintWindow paints the full non-client window at (0, 0). It cannot be
+    # cropped as a client-area capture without shifting pixels, so client
+    # captures use the visible screen region and share coordinates with input.
+    effective_print_window = requested_print_window and bool(hwnd) and not client
+    raw = _capture_bgra(x, y, width, height, hwnd, effective_print_window)
 
     from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
     from PyQt6.QtGui import QImage
@@ -548,6 +578,8 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
             "use_hwnd_for_mouse": bool(hwnd and client),
         },
         "client": client,
+        "capture_method": "print-window" if effective_print_window else "screen-copy",
+        "window": window,
         "hwnd": hwnd,
         "captured_at": time.time(),
     }
@@ -559,27 +591,49 @@ def activate(payload: dict[str, Any]) -> dict[str, Any]:
     if not hwnd or not user32.IsWindow(hwnd):
         raise DesktopOperationError(f"Window does not exist: {hwnd}")
     user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.ShowWindowAsync(hwnd, SW_RESTORE)
+    if user32.IsIconic(hwnd):
+        time.sleep(0.05)
     foreground = int(user32.GetForegroundWindow() or 0)
     current_thread = int(kernel32.GetCurrentThreadId())
     foreground_thread = int(user32.GetWindowThreadProcessId(foreground, None)) if foreground else 0
     target_thread = int(user32.GetWindowThreadProcessId(hwnd, None))
-    attached_foreground = bool(foreground_thread and foreground_thread != current_thread)
-    attached_target = bool(target_thread and target_thread != current_thread)
-    if attached_foreground:
-        user32.AttachThreadInput(current_thread, foreground_thread, True)
-    if attached_target:
-        user32.AttachThreadInput(current_thread, target_thread, True)
+    attached_threads: list[int] = []
+    for thread_id in dict.fromkeys((foreground_thread, target_thread)):
+        if thread_id and thread_id != current_thread:
+            if user32.AttachThreadInput(current_thread, thread_id, True):
+                attached_threads.append(thread_id)
     try:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
+        user32.SetActiveWindow(hwnd)
         user32.SetFocus(hwnd)
     finally:
-        if attached_target:
-            user32.AttachThreadInput(current_thread, target_thread, False)
-        if attached_foreground:
-            user32.AttachThreadInput(current_thread, foreground_thread, False)
+        for thread_id in reversed(attached_threads):
+            user32.AttachThreadInput(current_thread, thread_id, False)
+
+    deadline = time.monotonic() + 0.5
     now = int(user32.GetForegroundWindow() or 0)
-    return {"hwnd": hwnd, "foreground_hwnd": now, "activated": now == hwnd, "title": _window_text(hwnd)}
+    while now != hwnd and time.monotonic() < deadline:
+        time.sleep(0.01)
+        now = int(user32.GetForegroundWindow() or 0)
+    if now != hwnd:
+        # A synthetic Alt press is the documented foreground-lock escape used
+        # by desktop automation. It is always released before retrying focus.
+        _send_inputs([_key_input(VK["alt"]), _key_input(VK["alt"], True)])
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            now = int(user32.GetForegroundWindow() or 0)
+            if now == hwnd:
+                break
+            time.sleep(0.01)
+    if now != hwnd:
+        raise DesktopOperationError(
+            f"Window activation failed: requested {hwnd}, foreground is {now}. Input was not sent."
+        )
+    return {"hwnd": hwnd, "foreground_hwnd": now, "activated": True, "title": _window_text(hwnd)}
 
 
 def _send_inputs(items: list[INPUT]) -> None:
@@ -620,8 +674,48 @@ def _absolute_mouse_move(x: int, y: int) -> INPUT:
     )
 
 
+def _rect_matches(expected: dict[str, Any] | None, actual: tuple[int, int, int, int]) -> bool:
+    if not isinstance(expected, dict):
+        return False
+    x, y, width, height = actual
+    return all(
+        int(expected.get(key, 0)) == value
+        for key, value in (("x", x), ("y", y), ("width", width), ("height", height))
+    )
+
+
+def _validate_screenshot_guard(payload: dict[str, Any]) -> None:
+    guard = payload.get("screenshot_guard")
+    if not isinstance(guard, dict):
+        return
+    captured_at = float(guard.get("captured_at") or 0)
+    if captured_at <= 0:
+        raise DesktopOperationError("Screenshot guard is missing captured_at.")
+    if time.time() - captured_at > 300:
+        raise DesktopOperationError("Screenshot is stale; capture again before sending input.")
+    expected_hwnd = int(guard.get("hwnd") or 0)
+    payload_hwnd = int(payload.get("hwnd") or 0)
+    if expected_hwnd != payload_hwnd:
+        raise DesktopOperationError("Screenshot HWND does not match the input target.")
+    if expected_hwnd:
+        current = _window_info(expected_hwnd)
+        expected_window = guard.get("window") or {}
+        if expected_window.get("pid") and int(expected_window["pid"]) != current["pid"]:
+            raise DesktopOperationError("Screenshot window identity changed; input was not sent.")
+        if expected_window.get("process_path") and expected_window["process_path"] != current["process_path"]:
+            raise DesktopOperationError("Screenshot window process changed; input was not sent.")
+        if expected_window.get("rect") and expected_window["rect"] != current["rect"]:
+            raise DesktopOperationError("Screenshot window geometry changed; input was not sent.")
+        client = bool(guard.get("client"))
+        if not _rect_matches(guard.get("source_rect"), _window_rect(expected_hwnd, client=client)):
+            raise DesktopOperationError("Screenshot source geometry changed; input was not sent.")
+    elif not _rect_matches(guard.get("source_rect"), _virtual_bounds()):
+        raise DesktopOperationError("Virtual screen geometry changed; input was not sent.")
+
+
 def mouse(payload: dict[str, Any]) -> dict[str, Any]:
     _require_windows()
+    _validate_screenshot_guard(payload)
     if payload.get("activate") and payload.get("hwnd"):
         activate({"hwnd": payload["hwnd"]})
     action = str(payload.get("action") or "click").lower()
@@ -744,23 +838,58 @@ def batch(payload: dict[str, Any]) -> dict[str, Any]:
         raise DesktopOperationError("Batch is limited to 64 actions.")
     results: list[dict[str, Any]] = []
     total_pause_ms = 0
-    for index, item in enumerate(actions):
-        if not isinstance(item, dict):
-            raise DesktopOperationError(f"Batch action {index} must be an object.")
-        operation = str(item.get("op") or item.get("operation") or "")
-        action_payload = {key: value for key, value in item.items() if key not in {"op", "operation"}}
-        if operation == "pause":
-            pause_ms = max(0, min(int(action_payload.get("ms", 0)), 5000))
-            total_pause_ms += pause_ms
-            if total_pause_ms > 30_000:
-                raise DesktopOperationError("Batch pause time is limited to 30 seconds.")
-            time.sleep(pause_ms / 1000)
-            results.append({"pause_ms": pause_ms})
-            continue
-        if operation in {"batch", "screenshot"}:
-            raise DesktopOperationError(f"Batch does not allow operation: {operation}")
-        results.append(execute_desktop_operation(f"desktop.{operation}", action_payload))
-    return {"results": results, "count": len(results)}
+    held_keys: list[str] = []
+    held_buttons: list[str] = []
+
+    def release_held() -> list[dict[str, Any]]:
+        released: list[dict[str, Any]] = []
+        if held_keys:
+            released.append(key({"keys": list(held_keys), "action": "up"}))
+            held_keys.clear()
+        for button in reversed(held_buttons):
+            released.append(mouse({"action": "up", "button": button}))
+        held_buttons.clear()
+        return released
+
+    try:
+        for index, item in enumerate(actions):
+            if not isinstance(item, dict):
+                raise DesktopOperationError(f"Batch action {index} must be an object.")
+            operation = str(item.get("op") or item.get("operation") or "")
+            action_payload = {key: value for key, value in item.items() if key not in {"op", "operation"}}
+            if operation == "pause":
+                pause_ms = max(0, min(int(action_payload.get("ms", 0)), 5000))
+                total_pause_ms += pause_ms
+                if total_pause_ms > 30_000:
+                    raise DesktopOperationError("Batch pause time is limited to 30 seconds.")
+                time.sleep(pause_ms / 1000)
+                results.append({"pause_ms": pause_ms})
+                continue
+            if operation not in {"activate", "mouse", "key", "type"}:
+                raise DesktopOperationError(f"Batch does not allow operation: {operation}")
+            result = execute_desktop_operation(f"desktop.{operation}", action_payload)
+            results.append(result)
+            if operation == "key":
+                names = list(result.get("keys") or [])
+                if result.get("action") == "down":
+                    held_keys.extend(name for name in names if name not in held_keys)
+                elif result.get("action") == "up":
+                    held_keys = [name for name in held_keys if name not in names]
+            elif operation == "mouse":
+                button = str(result.get("button") or "left")
+                if result.get("action") == "down" and button not in held_buttons:
+                    held_buttons.append(button)
+                elif result.get("action") == "up" and button in held_buttons:
+                    held_buttons.remove(button)
+    except Exception:
+        release_held()
+        raise
+    auto_released = release_held()
+    return {
+        "results": results,
+        "count": len(results),
+        "auto_released": auto_released,
+    }
 
 
 def execute_desktop_operation(op: str, payload: dict[str, Any]) -> dict[str, Any]:

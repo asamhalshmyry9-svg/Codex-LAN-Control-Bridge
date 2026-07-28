@@ -10,6 +10,7 @@ from PyQt6.QtGui import QAction, QCloseEvent, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QSpinBox,
     QSystemTrayIcon,
     QTableWidget,
@@ -53,7 +55,15 @@ from .desktop import get_availability_guard
 from .qt_runtime import BridgeSignals
 from .runtime import HostRuntime, SlaveRuntime
 from .startup import is_autostart_enabled, set_autostart
-from .updater import download_release, fetch_latest_release, is_newer, launch_replacement
+from .updater import (
+    UpdateCancelled,
+    UpdateProgress,
+    UpdateStageError,
+    download_release,
+    fetch_latest_release,
+    is_newer,
+    launch_replacement,
+)
 
 
 def resource_path(name: str) -> Path:
@@ -64,7 +74,111 @@ def resource_path(name: str) -> Path:
 class WorkerSignals(QObject):
     update_result = pyqtSignal(object, object, bool)
     download_result = pyqtSignal(object)
-    download_error = pyqtSignal(str)
+    download_progress = pyqtSignal(object)
+    download_error = pyqtSignal(str, str)
+    download_cancelled = pyqtSignal()
+
+
+def _format_bytes(value: float) -> str:
+    units = ("B", "KiB", "MiB", "GiB")
+    amount = float(value)
+    for unit in units:
+        if amount < 1024 or unit == units[-1]:
+            return f"{amount:.1f} {unit}" if unit != "B" else f"{int(amount)} B"
+        amount /= 1024
+    return f"{int(value)} B"
+
+
+class UpdateProgressDialog(QDialog):
+    cancel_requested = pyqtSignal()
+
+    def __init__(self, version: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.active = True
+        self.setWindowTitle(f"更新到 v{version}")
+        self.setMinimumWidth(500)
+        self.setModal(False)
+        self.stage_label = QLabel("正在准备更新")
+        self.stage_label.setStyleSheet("font-size:15px;font-weight:600;")
+        self.detail_label = QLabel("正在读取 Release 信息")
+        self.detail_label.setWordWrap(True)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setMinimumHeight(22)
+        self.cancel_button = QPushButton("取消")
+        self.cancel_button.clicked.connect(self._cancel)
+        self.retry_button = QPushButton("重试")
+        self.retry_button.hide()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(12)
+        layout.addWidget(self.stage_label)
+        layout.addWidget(self.detail_label)
+        layout.addWidget(self.progress)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self.retry_button)
+        buttons.addWidget(self.cancel_button)
+        layout.addLayout(buttons)
+
+    def _cancel(self) -> None:
+        if not self.active:
+            self.close()
+            return
+        self.cancel_button.setEnabled(False)
+        self.stage_label.setText("正在取消")
+        self.detail_label.setText("当前网络读取结束后将停止，不会进入安装阶段。")
+        self.progress.setRange(0, 0)
+        self.cancel_requested.emit()
+
+    def set_progress(self, progress: UpdateProgress) -> None:
+        stages = {
+            "preparing": "正在准备",
+            "downloading": "正在下载",
+            "verifying": "正在校验",
+            "extracting": "正在解压",
+            "ready": "准备安装",
+        }
+        self.stage_label.setText(stages.get(progress.stage, progress.message))
+        detail = progress.message
+        if progress.stage == "downloading" and progress.total > 0:
+            detail = f"{_format_bytes(progress.current)} / {_format_bytes(progress.total)}"
+            if progress.bytes_per_second > 0:
+                detail += f"，{_format_bytes(progress.bytes_per_second)}/s"
+        self.detail_label.setText(detail)
+        percent = progress.percent
+        if percent is None or progress.stage in {"preparing", "verifying"}:
+            self.progress.setRange(0, 0)
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(percent)
+
+    def set_failed(self, stage: str, message: str) -> None:
+        self.active = False
+        self.stage_label.setText(f"更新失败：{stage}")
+        self.detail_label.setText(message)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.setText("关闭")
+        self.retry_button.show()
+
+    def set_waiting_restart(self) -> None:
+        self.stage_label.setText("等待重启")
+        self.detail_label.setText("即将打开独立安装窗口，完成备份、安装和重启。")
+        self.progress.setRange(0, 0)
+        self.cancel_button.setEnabled(False)
+
+    def mark_cancelled(self) -> None:
+        self.active = False
+        self.reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.active:
+            self._cancel()
+            event.ignore()
+        else:
+            event.accept()
 
 
 class HostTab(QWidget):
@@ -300,10 +414,16 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.autostart_launch = autostart
         self.allow_exit = False
+        self.update_in_progress = False
+        self.update_dialog: UpdateProgressDialog | None = None
+        self.update_cancel_event: threading.Event | None = None
+        self.update_release: object | None = None
         self.worker_signals = WorkerSignals()
         self.worker_signals.update_result.connect(self._handle_update_result)
         self.worker_signals.download_result.connect(self._apply_downloaded_update)
+        self.worker_signals.download_progress.connect(self._update_download_progress)
         self.worker_signals.download_error.connect(self._download_failed)
+        self.worker_signals.download_cancelled.connect(self._download_cancelled)
         self.setWindowTitle(f"{DISPLAY_NAME} v{__version__}")
         self.resize(1060, 720)
         icon = QIcon(str(resource_path("app.ico")))
@@ -414,6 +534,12 @@ class MainWindow(QMainWindow):
             self.check_for_updates(True)
 
     def check_for_updates(self, manual: bool) -> None:
+        if self.update_in_progress and self.update_dialog is not None:
+            self.update_dialog.show()
+            self.update_dialog.raise_()
+            self.update_dialog.activateWindow()
+            return
+
         def worker() -> None:
             try:
                 release = fetch_latest_release()
@@ -455,27 +581,77 @@ class MainWindow(QMainWindow):
             set_skipped_version(None)
 
     def _download_update(self, release: object) -> None:
+        if self.update_in_progress and self.update_dialog is not None:
+            self.update_dialog.show()
+            self.update_dialog.raise_()
+            self.update_dialog.activateWindow()
+            return
+        self.update_in_progress = True
+        self.update_release = release
+        self.update_cancel_event = threading.Event()
+        self.update_dialog = UpdateProgressDialog(str(release.version), self)
+        self.update_dialog.cancel_requested.connect(self.update_cancel_event.set)
+        self.update_dialog.retry_button.clicked.connect(self._retry_update)
+        self.update_dialog.show()
         self.tray.showMessage(DISPLAY_NAME, "正在下载更新…")
 
         def worker() -> None:
             try:
-                self.worker_signals.download_result.emit(download_release(release))
+                path = download_release(
+                    release,
+                    progress=self.worker_signals.download_progress.emit,
+                    cancelled=self.update_cancel_event.is_set if self.update_cancel_event else None,
+                )
+                self.worker_signals.download_result.emit(path)
+            except UpdateCancelled:
+                self.worker_signals.download_cancelled.emit()
+            except UpdateStageError as exc:
+                self.worker_signals.download_error.emit(exc.stage, str(exc))
             except Exception as exc:
-                self.worker_signals.download_error.emit(str(exc))
+                self.worker_signals.download_error.emit("unknown", str(exc))
 
         threading.Thread(target=worker, name="CodexLanBridgeUpdateDownload", daemon=True).start()
 
+    def _retry_update(self) -> None:
+        release = self.update_release
+        if release is None:
+            return
+        if self.update_dialog is not None:
+            self.update_dialog.close()
+        self.update_in_progress = False
+        self._download_update(release)
+
+    def _update_download_progress(self, progress: object) -> None:
+        if self.update_dialog is not None and isinstance(progress, UpdateProgress):
+            self.update_dialog.set_progress(progress)
+
     def _apply_downloaded_update(self, path: object) -> None:
+        if self.update_dialog is not None:
+            self.update_dialog.set_waiting_restart()
         try:
             launch_replacement(Path(path))
         except Exception as exc:
-            QMessageBox.warning(self, "无法自动更新", str(exc))
+            self._download_failed("installing", str(exc))
             return
         self.allow_exit = True
         QApplication.quit()
 
-    def _download_failed(self, message: str) -> None:
-        QMessageBox.warning(self, "更新失败", message)
+    def _download_failed(self, stage: str, message: str) -> None:
+        self.update_in_progress = False
+        if self.update_dialog is not None:
+            self.update_dialog.set_failed(stage, message)
+            self.update_dialog.show()
+            self.update_dialog.raise_()
+            self.update_dialog.activateWindow()
+        else:
+            QMessageBox.warning(self, "更新失败", f"{stage}: {message}")
+
+    def _download_cancelled(self) -> None:
+        self.update_in_progress = False
+        if self.update_dialog is not None:
+            self.update_dialog.mark_cancelled()
+        self.update_dialog = None
+        self.update_cancel_event = None
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.allow_exit:
@@ -483,6 +659,9 @@ class MainWindow(QMainWindow):
             return
         event.ignore()
         self.hide()
+        if self.update_in_progress and self.update_dialog is not None:
+            self.update_dialog.show()
+            self.update_dialog.raise_()
         self.tray.showMessage(DISPLAY_NAME, "应用继续在托盘运行，右键托盘可退出。")
 
     def show_from_tray(self) -> None:

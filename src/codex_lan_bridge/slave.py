@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import getpass
 import socket
+import uuid
 from typing import Any, Callable
 
 from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType, web
 
+from . import __version__
 from .auth import build_challenge_response
 from .config import load_or_create_client_id
 from .constants import (
+    BRIDGE_CAPABILITIES,
     DEFAULT_API_BIND_HOST,
     DEFAULT_API_PORT,
     DEFAULT_SLAVE_PORT,
@@ -25,13 +28,26 @@ from .protocol import (
     error_response,
     event,
     parse_message,
+    remote_error_http_status,
     request,
     success_response,
 )
-from .shell import run_powershell
+from .shell import ShellExecutionManager
 
 LogCallback = Callable[[str], None]
 ConnectedCallback = Callable[[], None]
+
+
+def _raise_remote_http(exc: BridgeRemoteError) -> None:
+    status = remote_error_http_status(exc.code)
+    exception = {
+        400: web.HTTPBadRequest,
+        403: web.HTTPForbidden,
+        404: web.HTTPNotFound,
+        502: web.HTTPBadGateway,
+        504: web.HTTPGatewayTimeout,
+    }.get(status, web.HTTPUnprocessableEntity)
+    raise exception(text=str(exc)) from exc
 
 
 class SlaveClient:
@@ -65,6 +81,7 @@ class SlaveClient:
         self._ws: ClientWebSocketResponse | None = None
         self._api_runner: web.AppRunner | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._shell = ShellExecutionManager()
 
     @property
     def url(self) -> str:
@@ -94,6 +111,7 @@ class SlaveClient:
                 except asyncio.TimeoutError:
                     pass
         finally:
+            await self._shell.stop()
             await self._stop_api()
             self._fail_pending("connection stopped")
             self._log("从机服务已停止")
@@ -111,10 +129,15 @@ class SlaveClient:
     async def _start_api(self) -> None:
         app = web.Application()
         app.router.add_get("/api/v1/targets", self._api_targets)
+        app.router.add_post("/api/v1/targets/{target_id}/shell/start", self._api_shell_start)
+        app.router.add_get("/api/v1/targets/{target_id}/shell/{execution_id}", self._api_shell_status)
+        app.router.add_post(
+            "/api/v1/targets/{target_id}/shell/{execution_id}/cancel", self._api_shell_cancel
+        )
         app.router.add_post("/api/v1/targets/{target_id}/shell", self._api_shell)
         app.router.add_post("/api/v1/targets/{target_id}/fs/{operation}", self._api_fs)
         app.router.add_post("/api/v1/targets/{target_id}/desktop/{operation}", self._api_desktop)
-        self._api_runner = web.AppRunner(app)
+        self._api_runner = web.AppRunner(app, handler_cancellation=True)
         await self._api_runner.setup()
         site = web.TCPSite(self._api_runner, self.api_bind_host, self.api_port)
         await site.start()
@@ -164,6 +187,7 @@ class SlaveClient:
                         pass
                     self._ws = None
                     self._fail_pending("host disconnected")
+                    await self._shell.stop()
 
     async def _authenticate(self, ws: ClientWebSocketResponse) -> None:
         first = await asyncio.wait_for(ws.receive(), timeout=15)
@@ -191,6 +215,8 @@ class SlaveClient:
                     "display_name": self.display_name,
                     "hostname": socket.gethostname(),
                     "user": getpass.getuser(),
+                    "bridge_version": __version__,
+                    "capabilities": list(BRIDGE_CAPABILITIES),
                 },
             ).to_json()
         )
@@ -216,12 +242,14 @@ class SlaveClient:
         try:
             payload = envelope.payload or {}
             if envelope.op == "shell":
-                result = await run_powershell(
-                    str(payload.get("command") or ""),
-                    cwd=payload.get("cwd"),
-                    timeout_sec=payload.get("timeout_sec") or 60,
-                    env=payload.get("env"),
-                )
+                started = await self._shell.start(payload)
+                result = await self._shell.wait(str(started["execution_id"]))
+            elif envelope.op == "shell.start":
+                result = await self._shell.start(payload)
+            elif envelope.op == "shell.status":
+                result = self._shell.status(str(payload.get("execution_id") or ""))
+            elif envelope.op == "shell.cancel":
+                result = await self._shell.cancel(str(payload.get("execution_id") or ""))
             elif envelope.op and envelope.op.startswith("fs."):
                 result = execute_fs_operation(envelope.op, payload)
             elif envelope.op and envelope.op.startswith("desktop."):
@@ -285,18 +313,70 @@ class SlaveClient:
                 "client_id": self.client_id,
                 "display_name": self.display_name,
                 "is_bridge_host": False,
+                "bridge_version": __version__,
             }
             return web.json_response(result)
         except BridgeRemoteError as exc:
-            raise web.HTTPBadGateway(text=str(exc)) from exc
+            _raise_remote_http(exc)
 
     async def _api_shell(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
         body = await _json_body(request_obj)
+        body.setdefault("execution_id", request_obj.headers.get("X-Execution-Id") or uuid.uuid4().hex)
         timeout_sec = body.get("timeout_sec", 120)
-        return await self._route_response(
-            request_obj.match_info["target_id"], "shell", body, timeout_sec
-        )
+        target = request_obj.match_info["target_id"]
+        try:
+            return await self._route_response(target, "shell", body, timeout_sec)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(
+                    self._route(
+                        target,
+                        "shell.cancel",
+                        {"execution_id": body["execution_id"]},
+                        10,
+                    )
+                )
+            except Exception:
+                pass
+            raise
+
+    async def _api_shell_start(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        body = await _json_body(request_obj)
+        try:
+            result = await self._route(
+                request_obj.match_info["target_id"], "shell.start", body, 15
+            )
+            return web.json_response(result, status=202)
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
+
+    async def _api_shell_status(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        try:
+            result = await self._route(
+                request_obj.match_info["target_id"],
+                "shell.status",
+                {"execution_id": request_obj.match_info["execution_id"]},
+                15,
+            )
+            return web.json_response(result)
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
+
+    async def _api_shell_cancel(self, request_obj: web.Request) -> web.Response:
+        self._check_api_auth(request_obj)
+        try:
+            result = await self._route(
+                request_obj.match_info["target_id"],
+                "shell.cancel",
+                {"execution_id": request_obj.match_info["execution_id"]},
+                15,
+            )
+            return web.json_response(result)
+        except BridgeRemoteError as exc:
+            _raise_remote_http(exc)
 
     async def _api_fs(self, request_obj: web.Request) -> web.Response:
         self._check_api_auth(request_obj)
@@ -361,7 +441,7 @@ class SlaveClient:
         try:
             return web.json_response(await self._route(target, op, payload, timeout_sec))
         except BridgeRemoteError as exc:
-            raise web.HTTPBadGateway(text=str(exc)) from exc
+            _raise_remote_http(exc)
 
 
 async def _json_body(request_obj: web.Request) -> dict[str, Any]:
