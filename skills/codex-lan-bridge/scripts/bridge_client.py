@@ -8,6 +8,9 @@ import ntpath
 import os
 import re
 import sys
+import tempfile
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -17,6 +20,7 @@ from urllib.request import Request, urlopen
 
 DEFAULT_TIMEOUT = 300.0
 DEFAULT_CHUNK_SIZE = 1024 * 1024
+DEFAULT_PUSH_CHUNK_THRESHOLD = 16 * 1024 * 1024
 DEFAULT_MAX_BYTES = 256 * 1024
 DEFAULT_MAX_LINES = 1000
 
@@ -155,9 +159,34 @@ def _api_post(
     )
 
 
+def _api_get(
+    config: dict[str, str],
+    target: str,
+    suffix: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
+    return _request_json(
+        "GET",
+        config["api_url"],
+        config["token"],
+        f"/api/v1/targets/{target}/{suffix.lstrip('/')}",
+        timeout=timeout,
+    )
+
+
 def _print_json(data: dict[str, Any]) -> None:
     json.dump(data, sys.stdout, ensure_ascii=False, indent=2)
     sys.stdout.write("\n")
+
+
+def _bridge_api_error_hint(exc: HTTPError | URLError) -> str:
+    if isinstance(exc, HTTPError) and exc.code == 502:
+        return (
+            "run `targets` now; if the target disappeared, treat it as offline and keep the work pending. "
+            "If it is still listed, retry once and then inspect the host bridge GUI, token, and route."
+        )
+    return "confirm the host bridge GUI is running and the Skill API token is current."
 
 
 def _ps_quote(value: str) -> str:
@@ -180,14 +209,88 @@ def _run_script(
     *,
     timeout: float = DEFAULT_TIMEOUT,
     cwd: str | None = None,
+    memory_limit_mb: int | None = None,
+    process_limit: int | None = None,
+    output_limit_bytes: int | None = None,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "command": _encoded_powershell_invocation(script),
-        "timeout_sec": timeout,
-    }
+    payload: dict[str, Any] = {"script_b64": _utf16_b64(script), "timeout_sec": timeout}
     if cwd:
         payload["cwd"] = cwd
-    return _api_post(config, target, "shell", payload, timeout=timeout + 10)
+    for name, value in (
+        ("memory_limit_mb", memory_limit_mb),
+        ("process_limit", process_limit),
+        ("output_limit_bytes", output_limit_bytes),
+    ):
+        if value is not None:
+            payload[name] = value
+    return _run_managed_shell(
+        config,
+        target,
+        payload,
+        timeout=timeout,
+        legacy_command=_encoded_powershell_invocation(script),
+    )
+
+
+def _run_managed_shell(
+    config: dict[str, str],
+    target: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float,
+    legacy_command: str | None = None,
+) -> dict[str, Any]:
+    execution_id = str(payload.get("execution_id") or uuid.uuid4().hex)
+    managed_payload = dict(payload) | {"execution_id": execution_id, "timeout_sec": timeout}
+    try:
+        started = _api_post(config, target, "shell/start", managed_payload, timeout=15)
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        unsupported = exc.code in {404, 405} or (
+            exc.code == 422
+            and "shell.start" in detail
+            and ("unsupported" in detail.lower() or "不支持" in detail)
+        )
+        if not unsupported:
+            raise
+        fallback = dict(payload)
+        if legacy_command is not None:
+            fallback.pop("script_b64", None)
+            fallback["command"] = legacy_command
+        print(
+            "warning: target bridge lacks managed shell jobs; legacy execution cannot report status or cancel safely",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _api_post(config, target, "shell", fallback, timeout=timeout + 10)
+
+    execution_id = str(started.get("execution_id") or execution_id)
+    print(f"bridge execution_id={execution_id}", file=sys.stderr, flush=True)
+    deadline = time.monotonic() + float(timeout) + 15
+    try:
+        while True:
+            status = _api_get(config, target, f"shell/{execution_id}", timeout=15)
+            state = str(status.get("state") or "")
+            if state in {"completed", "timed_out", "cancelled", "failed", "cleanup_failed"}:
+                if state == "failed":
+                    raise RuntimeError(str(status.get("error") or "Remote shell execution failed"))
+                result = dict(status.get("result") or {})
+                result["execution_id"] = execution_id
+                result["execution_state"] = state
+                if state == "cleanup_failed":
+                    raise RuntimeError(
+                        f"Remote shell cleanup was not verified for {execution_id}: {result.get('cleanup')}"
+                    )
+                return result
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Managed shell status deadline exceeded: {execution_id}")
+            time.sleep(0.2)
+    except (KeyboardInterrupt, TimeoutError):
+        try:
+            _api_post(config, target, f"shell/{execution_id}/cancel", {}, timeout=15)
+        except Exception:
+            pass
+        raise
 
 
 def _require_shell_success(result: dict[str, Any]) -> None:
@@ -294,20 +397,44 @@ def cmd_ps(args: argparse.Namespace, config: dict[str, str]) -> int:
         payload["timeout_sec"] = args.timeout
     if args.env:
         payload["env"] = dict(item.split("=", 1) for item in args.env)
-    result = _api_post(config, _resolve_target(args), "shell", payload, timeout=args.timeout)
+    for name in ("memory_limit_mb", "process_limit", "output_limit_bytes"):
+        value = getattr(args, name, None)
+        if value is not None:
+            payload[name] = value
+    result = _run_managed_shell(
+        config,
+        _resolve_target(args),
+        payload,
+        timeout=args.timeout,
+        legacy_command=args.command,
+    )
     _print_json(result)
     return 0
 
 
 def cmd_ps64(args: argparse.Namespace, config: dict[str, str]) -> int:
-    result = _run_script(config, _resolve_target(args), args.command, timeout=args.timeout, cwd=args.cwd)
+    result = _run_script(
+        config,
+        _resolve_target(args),
+        args.command,
+        timeout=args.timeout,
+        cwd=args.cwd,
+        **_shell_limits(args),
+    )
     _print_json(result)
     return 0
 
 
 def cmd_ps_file(args: argparse.Namespace, config: dict[str, str]) -> int:
     script = Path(args.script).read_text(encoding=args.encoding)
-    result = _run_script(config, _resolve_target(args), script, timeout=args.timeout, cwd=args.cwd)
+    result = _run_script(
+        config,
+        _resolve_target(args),
+        script,
+        timeout=args.timeout,
+        cwd=args.cwd,
+        **_shell_limits(args),
+    )
     _print_json(result)
     return 0
 
@@ -316,7 +443,37 @@ def cmd_ps_stdin(args: argparse.Namespace, config: dict[str, str]) -> int:
     script = sys.stdin.read()
     if not script.strip():
         raise ValueError("ps-stdin requires script content on stdin")
-    result = _run_script(config, _resolve_target(args), script, timeout=args.timeout, cwd=args.cwd)
+    result = _run_script(
+        config,
+        _resolve_target(args),
+        script,
+        timeout=args.timeout,
+        cwd=args.cwd,
+        **_shell_limits(args),
+    )
+    _print_json(result)
+    return 0
+
+
+def cmd_ps_status(args: argparse.Namespace, config: dict[str, str]) -> int:
+    result = _api_get(
+        config,
+        _resolve_target(args),
+        f"shell/{args.execution_id}",
+        timeout=args.timeout,
+    )
+    _print_json(result)
+    return 0
+
+
+def cmd_ps_cancel(args: argparse.Namespace, config: dict[str, str]) -> int:
+    result = _api_post(
+        config,
+        _resolve_target(args),
+        f"shell/{args.execution_id}/cancel",
+        {},
+        timeout=args.timeout,
+    )
     _print_json(result)
     return 0
 
@@ -358,10 +515,159 @@ def cmd_delete(args: argparse.Namespace, config: dict[str, str]) -> int:
 
 
 def cmd_push(args: argparse.Namespace, config: dict[str, str]) -> int:
-    payload = {"local": args.local, "remote": args.remote, "overwrite": args.overwrite}
-    result = _api_post(config, _resolve_target(args), "fs/push", payload, timeout=args.timeout)
+    local = Path(args.local)
+    threshold = _parse_size(args.chunk_threshold, DEFAULT_PUSH_CHUNK_THRESHOLD)
+    if local.is_file() and not args.single_request and local.stat().st_size > threshold:
+        result = _push_file_chunked(args, config, _resolve_target(args), local)
+    else:
+        payload = {"local": args.local, "remote": args.remote, "overwrite": args.overwrite}
+        result = _api_post(config, _resolve_target(args), "fs/push", payload, timeout=args.timeout)
     _print_json(result)
     return 0
+
+
+def _create_remote_push_temp(config: dict[str, str], target: str, timeout: float) -> str:
+    name = f"codex-lan-bridge-push-{uuid.uuid4().hex}"
+    script = f"""
+$ErrorActionPreference='Stop'
+$path = Join-Path ([IO.Path]::GetTempPath()) {_ps_quote(name)}
+[void](New-Item -ItemType Directory -Path $path -Force)
+[Console]::Write($path)
+"""
+    result = _run_script(config, target, script, timeout=timeout)
+    _require_shell_success(result)
+    path = str(result.get("stdout") or "").strip()
+    if not path:
+        raise ValueError("Remote did not return a temporary directory for chunked push")
+    return path
+
+
+def _cleanup_remote_push_temp(config: dict[str, str], target: str, path: str, timeout: float) -> None:
+    script = f"""
+$ErrorActionPreference='Stop'
+if (Test-Path -LiteralPath {_ps_quote(path)}) {{
+  Remove-Item -LiteralPath {_ps_quote(path)} -Recurse -Force
+}}
+"""
+    result = _run_script(config, target, script, timeout=timeout)
+    _require_shell_success(result)
+
+
+def _push_file_chunked(
+    args: argparse.Namespace,
+    config: dict[str, str],
+    target: str,
+    local: Path,
+) -> dict[str, Any]:
+    chunk_size = _parse_size(args.chunk_size, DEFAULT_CHUNK_SIZE)
+    if chunk_size <= 0:
+        raise ValueError("Chunk size must be greater than zero")
+
+    size = local.stat().st_size
+    local_hash = _sha256_file(local)
+    remote_temp = _create_remote_push_temp(config, target, args.timeout)
+    chunks = 0
+    cleanup_error: str | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="codex-lan-bridge-push-") as temp_dir:
+            part_path = Path(temp_dir) / "part.bin"
+            with local.open("rb") as source:
+                while True:
+                    raw = source.read(chunk_size)
+                    if not raw:
+                        break
+                    part_path.write_bytes(raw)
+                    remote_part = ntpath.join(remote_temp, f"{chunks:08d}.part")
+                    _api_post(
+                        config,
+                        target,
+                        "fs/push",
+                        {"local": str(part_path), "remote": remote_part, "overwrite": True},
+                        timeout=args.timeout,
+                    )
+                    chunks += 1
+                    if args.progress:
+                        transferred = min(chunks * chunk_size, size)
+                        print(f"pushed {transferred}/{size} bytes", file=sys.stderr)
+
+        overwrite = "$true" if args.overwrite else "$false"
+        assembly_script = f"""
+$ErrorActionPreference='Stop'
+$chunkDir = {_ps_quote(remote_temp)}
+$requested = {_ps_quote(args.remote)}
+$destination = if (Test-Path -LiteralPath $requested -PathType Container) {{
+  Join-Path $requested {_ps_quote(local.name)}
+}} else {{
+  $requested
+}}
+$destination = [IO.Path]::GetFullPath($destination)
+$parent = Split-Path -Parent $destination
+if (-not (Test-Path -LiteralPath $parent)) {{ [void](New-Item -ItemType Directory -Path $parent -Force) }}
+if ((Test-Path -LiteralPath $destination) -and -not {overwrite}) {{
+  throw "Remote destination exists: $destination"
+}}
+$parts = @(Get-ChildItem -LiteralPath $chunkDir -File -Filter '*.part' | Sort-Object Name)
+if ($parts.Count -ne {chunks}) {{ throw "Expected {chunks} chunks, found $($parts.Count)." }}
+$temporary = Join-Path $parent ('.' + [IO.Path]::GetFileName($destination) + '.codex-upload-' + [guid]::NewGuid().ToString('N') + '.tmp')
+$replacementBackup = $null
+try {{
+  $output = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try {{
+    foreach ($part in $parts) {{
+      $input = [IO.File]::OpenRead($part.FullName)
+      try {{ $input.CopyTo($output) }} finally {{ $input.Dispose() }}
+    }}
+  }} finally {{
+    $output.Dispose()
+  }}
+  $actualSize = (Get-Item -LiteralPath $temporary).Length
+  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $temporary).Hash.ToLowerInvariant()
+  if ($actualSize -ne {size}) {{ throw "Reassembled size mismatch: $actualSize != {size}" }}
+  if ($actualHash -ne {_ps_quote(local_hash)}) {{ throw "Reassembled SHA-256 mismatch: $actualHash" }}
+  if (Test-Path -LiteralPath $destination) {{
+    $replacementBackup = Join-Path $parent ('.' + [IO.Path]::GetFileName($destination) + '.codex-backup-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    [IO.File]::Replace($temporary, $destination, $replacementBackup, $true)
+  }} else {{
+    [IO.File]::Move($temporary, $destination)
+  }}
+  [pscustomobject]@{{
+    destination = $destination
+    size = $actualSize
+    sha256 = $actualHash
+  }} | ConvertTo-Json -Compress
+}} finally {{
+  if (Test-Path -LiteralPath $temporary) {{ Remove-Item -LiteralPath $temporary -Force }}
+  if ($replacementBackup -and (Test-Path -LiteralPath $replacementBackup)) {{
+    if (Test-Path -LiteralPath $destination) {{
+      Remove-Item -LiteralPath $replacementBackup -Force
+    }} else {{
+      Move-Item -LiteralPath $replacementBackup -Destination $destination -Force
+    }}
+  }}
+}}
+"""
+        assembled = _run_json_script(config, target, assembly_script, timeout=args.timeout)
+    finally:
+        try:
+            _cleanup_remote_push_temp(config, target, remote_temp, args.timeout)
+        except (HTTPError, URLError, TimeoutError, RuntimeError, OSError) as exc:
+            cleanup_error = str(exc)
+
+    result = {
+        "mode": "chunked",
+        "target": target,
+        "local": str(local),
+        "remote": assembled.get("destination", args.remote),
+        "size": size,
+        "chunks": chunks,
+        "chunk_size": chunk_size,
+        "sha256": local_hash,
+        "remote_sha256": assembled.get("sha256"),
+        "hash_match": assembled.get("sha256") == local_hash,
+    }
+    if cleanup_error:
+        result["cleanup_warning"] = cleanup_error
+    return result
 
 
 def _remote_file_hash(config: dict[str, str], target: str, path: str, timeout: float) -> str:
@@ -514,7 +820,16 @@ def cmd_logs(args: argparse.Namespace, config: dict[str, str]) -> int:
 
 
 def _local_mod_summary(root: Path) -> dict[str, Any]:
-    files = [path for path in root.rglob("*") if path.is_file()]
+    file_count = 0
+    total_bytes = 0
+    jar_hashes: dict[str, str] = {}
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        file_count += 1
+        total_bytes += path.stat().st_size
+        if path.suffix.lower() == ".jar":
+            jar_hashes[str(path.relative_to(root)).replace("/", "\\")] = _sha256_file(path)
     mod_info = root / "mod_info.json"
     version = None
     has_bom = False
@@ -522,12 +837,11 @@ def _local_mod_summary(root: Path) -> dict[str, Any]:
         raw = mod_info.read_bytes()
         has_bom = raw.startswith(b"\xef\xbb\xbf")
         version = json.loads(raw.decode("utf-8-sig")).get("version")
-    jar_hashes = {str(path.relative_to(root)).replace("/", "\\"): _sha256_file(path) for path in root.rglob("*.jar")}
     return {
         "exists": root.exists(),
         "root": str(root),
-        "file_count": len(files),
-        "total_bytes": sum(path.stat().st_size for path in files),
+        "file_count": file_count,
+        "total_bytes": total_bytes,
         "version": version,
         "mod_info_has_bom": has_bom,
         "jar_hashes": jar_hashes,
@@ -542,7 +856,8 @@ if (-not (Test-Path -LiteralPath $root -PathType Container)) {{
   [pscustomobject]@{{ exists=$false; root=$root }} | ConvertTo-Json -Compress
   exit 0
 }}
-$files = @(Get-ChildItem -LiteralPath $root -Recurse -File)
+$fileCount = [long]0
+$totalBytes = [long]0
 $modPath = Join-Path $root 'mod_info.json'
 $version = $null
 $hasBom = $false
@@ -552,15 +867,19 @@ if (Test-Path -LiteralPath $modPath) {{
   try {{ $version = (Get-Content -Raw -LiteralPath $modPath | ConvertFrom-Json).version }} catch {{ $version = $null }}
 }}
 $jarHashes = @{{}}
-Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.jar' | ForEach-Object {{
-  $rel = $_.FullName.Substring($root.Length).TrimStart('\\')
-  $jarHashes[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {{
+  $fileCount++
+  $totalBytes += $_.Length
+  if ($_.Extension -ieq '.jar') {{
+    $rel = $_.FullName.Substring($root.Length).TrimStart('\\')
+    $jarHashes[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+  }}
 }}
 [pscustomobject]@{{
   exists=$true
   root=$root
-  file_count=$files.Count
-  total_bytes=($files | Measure-Object -Property Length -Sum).Sum
+  file_count=$fileCount
+  total_bytes=$totalBytes
   version=$version
   mod_info_has_bom=$hasBom
   jar_hashes=$jarHashes
@@ -584,148 +903,6 @@ def _verify_sync(config: dict[str, str], target: str, local: str, remote: str, t
         "mod_info_no_bom": not bool(remote_summary.get("mod_info_has_bom")),
     }
 
-
-REMOTE_SELF_UPDATE_SCRIPT = r"""
-param(
-  [Parameter(Mandatory=$true)][string]$Url,
-  [string]$InstallDir = '',
-  [string]$InstallDirB64 = '',
-  [string]$Sha256 = '',
-  [string]$BackupDir = '',
-  [string]$BackupDirB64 = '',
-  [bool]$KeepBackup = $false,
-  [bool]$StartAfter = $true,
-  [int]$DelaySeconds = 3
-)
-
-$ErrorActionPreference = 'Stop'
-if ([string]::IsNullOrWhiteSpace($InstallDir) -and -not [string]::IsNullOrWhiteSpace($InstallDirB64)) {
-  $InstallDir = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($InstallDirB64))
-}
-if ([string]::IsNullOrWhiteSpace($BackupDir) -and -not [string]::IsNullOrWhiteSpace($BackupDirB64)) {
-  $BackupDir = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($BackupDirB64))
-}
-if ([string]::IsNullOrWhiteSpace($InstallDir)) {
-  throw "InstallDir is required"
-}
-$installDirFull = [System.IO.Path]::GetFullPath($InstallDir)
-$installRoot = Split-Path -Parent $installDirFull
-if ([string]::IsNullOrWhiteSpace($installRoot)) {
-  throw "Invalid install dir: $installDir"
-}
-if ([string]::IsNullOrWhiteSpace($BackupDir)) {
-  $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-  $BackupDir = Join-Path $installRoot "CodexLanBridge.backup-$stamp"
-}
-$backupDirFull = [System.IO.Path]::GetFullPath($BackupDir)
-if (-not $backupDirFull.StartsWith($installRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "Backup dir must stay under install root: $backupDirFull"
-}
-
-Start-Sleep -Seconds $DelaySeconds
-New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
-$work = Join-Path $env:TEMP ("CodexLanBridgeUpdate-" + [guid]::NewGuid().ToString('N'))
-$extract = Join-Path $work 'extract'
-$zipPath = Join-Path $work 'CodexLanBridge.zip'
-$logPath = Join-Path $installRoot 'CodexLanBridge-update.log'
-New-Item -ItemType Directory -Force -Path $extract | Out-Null
-
-try {
-  "[$(Get-Date -Format o)] downloading $Url" | Add-Content -LiteralPath $logPath -Encoding UTF8
-  Invoke-WebRequest -Uri $Url -OutFile $zipPath -UseBasicParsing
-  if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
-    if ($actual -ne $Sha256.ToLowerInvariant()) {
-      throw "SHA256 mismatch: expected $Sha256 actual $actual"
-    }
-  }
-  Expand-Archive -LiteralPath $zipPath -DestinationPath $extract -Force
-  $newApp = Join-Path $extract 'CodexLanBridge'
-  if (-not (Test-Path -LiteralPath (Join-Path $newApp 'CodexLanBridge.exe') -PathType Leaf)) {
-    $candidate = Get-ChildItem -LiteralPath $extract -Directory | Where-Object {
-      Test-Path -LiteralPath (Join-Path $_.FullName 'CodexLanBridge.exe') -PathType Leaf
-    } | Select-Object -First 1
-    if ($null -eq $candidate) {
-      throw "Extracted archive does not contain CodexLanBridge.exe"
-    }
-    $newApp = $candidate.FullName
-  }
-
-  Get-Process CodexLanBridge -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and $_.Path.StartsWith($installDirFull, [System.StringComparison]::OrdinalIgnoreCase)
-  } | Stop-Process -Force
-  Start-Sleep -Milliseconds 700
-
-  if (Test-Path -LiteralPath $backupDirFull) {
-    Remove-Item -LiteralPath $backupDirFull -Recurse -Force
-  }
-  if (Test-Path -LiteralPath $installDirFull) {
-    Move-Item -LiteralPath $installDirFull -Destination $backupDirFull -Force
-  }
-  Move-Item -LiteralPath $newApp -Destination $installDirFull -Force
-
-  $exe = Join-Path $installDirFull 'CodexLanBridge.exe'
-  if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    throw "Installed executable missing: $exe"
-  }
-  if ($StartAfter) {
-    Start-Process -FilePath $exe -WorkingDirectory $installDirFull
-  }
-  if (-not $KeepBackup -and (Test-Path -LiteralPath $backupDirFull)) {
-    Remove-Item -LiteralPath $backupDirFull -Recurse -Force
-  }
-  "[$(Get-Date -Format o)] updated install=$installDirFull backup=$backupDirFull keepBackup=$KeepBackup" |
-    Add-Content -LiteralPath $logPath -Encoding UTF8
-} catch {
-  "[$(Get-Date -Format o)] update failed: $($_.Exception.Message)" | Add-Content -LiteralPath $logPath -Encoding UTF8
-  throw
-} finally {
-  Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
-}
-"""
-
-
-def _remote_launcher_script(args: argparse.Namespace) -> str:
-    updater = REMOTE_SELF_UPDATE_SCRIPT.replace("'", "''")
-    backup_dir = args.backup_dir or ""
-    install_dir_b64 = _utf16_b64(args.install_dir)
-    backup_dir_b64 = _utf16_b64(backup_dir) if backup_dir else ""
-    backup_arg = f" -BackupDirB64 {_ps_quote(backup_dir_b64)}" if backup_dir_b64 else ""
-    keep_backup = "$true" if args.keep_backup else "$false"
-    start_after = "$false" if args.no_start else "$true"
-    keep_backup_literal = "`$true" if args.keep_backup else "`$false"
-    start_after_literal = "`$false" if args.no_start else "`$true"
-    sha256 = (args.sha256 or "").lower()
-    return f"""
-$ErrorActionPreference='Stop'
-$scriptPath = Join-Path $env:TEMP ('codex-lan-bridge-self-update-' + [guid]::NewGuid().ToString('N') + '.ps1')
-Set-Content -LiteralPath $scriptPath -Encoding UTF8 -Value '{updater}'
-$stdoutPath = Join-Path $env:TEMP ('codex-lan-bridge-self-update-' + [guid]::NewGuid().ToString('N') + '.out.txt')
-$stderrPath = Join-Path $env:TEMP ('codex-lan-bridge-self-update-' + [guid]::NewGuid().ToString('N') + '.err.txt')
-$invoke = @"
-`$ErrorActionPreference='Stop'
-& '$scriptPath' -Url {_ps_quote(args.url)} -InstallDirB64 {_ps_quote(install_dir_b64)} -Sha256 {_ps_quote(sha256)} -KeepBackup:{keep_backup_literal} -StartAfter:{start_after_literal} -DelaySeconds {int(args.delay_seconds)}{backup_arg}
-"@
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invoke))
-Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-[pscustomobject]@{{
-  started = $true
-  script = $scriptPath
-  stdout = $stdoutPath
-  stderr = $stderrPath
-  install_dir_b64 = {_ps_quote(install_dir_b64)}
-  backup_dir_b64 = {_ps_quote(backup_dir_b64)}
-  keep_backup = {keep_backup}
-  start_after = {start_after}
-}} | ConvertTo-Json -Compress
-"""
-
-
-def cmd_self_update(args: argparse.Namespace, config: dict[str, str]) -> int:
-    target = _resolve_target(args)
-    result = _run_json_script(config, target, _remote_launcher_script(args), timeout=args.timeout)
-    _print_json({"target": target, "self_update": result})
-    return 0
 
 
 def cmd_sync_dir(args: argparse.Namespace, config: dict[str, str]) -> int:
@@ -786,6 +963,20 @@ def _add_target_profile_timeout(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
 
 
+def _add_shell_limits(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--memory-limit-mb", type=int)
+    parser.add_argument("--process-limit", type=int)
+    parser.add_argument("--output-limit-bytes", type=int)
+
+
+def _shell_limits(args: argparse.Namespace) -> dict[str, int | None]:
+    return {
+        "memory_limit_mb": getattr(args, "memory_limit_mb", None),
+        "process_limit": getattr(args, "process_limit", None),
+        "output_limit_bytes": getattr(args, "output_limit_bytes", None),
+    }
+
+
 def _add_text_limits(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--local-out")
     parser.add_argument("--max-bytes", default=str(DEFAULT_MAX_BYTES))
@@ -804,21 +995,33 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--command", required=True)
     ps.add_argument("--cwd")
     ps.add_argument("--env", action="append")
+    _add_shell_limits(ps)
 
     ps64 = sub.add_parser("ps64")
     _add_target_profile_timeout(ps64)
     ps64.add_argument("--command", required=True)
     ps64.add_argument("--cwd")
+    _add_shell_limits(ps64)
 
     ps_file = sub.add_parser("ps-file")
     _add_target_profile_timeout(ps_file)
     ps_file.add_argument("--script", required=True)
     ps_file.add_argument("--encoding", default="utf-8")
     ps_file.add_argument("--cwd")
+    _add_shell_limits(ps_file)
 
     ps_stdin = sub.add_parser("ps-stdin")
     _add_target_profile_timeout(ps_stdin)
     ps_stdin.add_argument("--cwd")
+    _add_shell_limits(ps_stdin)
+
+    ps_status = sub.add_parser("ps-status")
+    _add_target_profile_timeout(ps_status)
+    ps_status.add_argument("--execution-id", required=True)
+
+    ps_cancel = sub.add_parser("ps-cancel")
+    _add_target_profile_timeout(ps_cancel)
+    ps_cancel.add_argument("--execution-id", required=True)
 
     ls = sub.add_parser("ls")
     _add_target_profile_timeout(ls)
@@ -848,6 +1051,10 @@ def build_parser() -> argparse.ArgumentParser:
     push.add_argument("--remote", required=True)
     push.add_argument("--overwrite", dest="overwrite", action="store_true", default=True)
     push.add_argument("--no-overwrite", dest="overwrite", action="store_false")
+    push.add_argument("--chunk-threshold", default=str(DEFAULT_PUSH_CHUNK_THRESHOLD))
+    push.add_argument("--chunk-size", default=str(DEFAULT_CHUNK_SIZE))
+    push.add_argument("--single-request", action="store_true")
+    push.add_argument("--progress", action="store_true")
 
     pull = sub.add_parser("pull")
     _add_target_profile_timeout(pull)
@@ -906,16 +1113,6 @@ def build_parser() -> argparse.ArgumentParser:
     sync_mod.add_argument("--local", required=True)
     sync_mod.add_argument("--verify", action="store_true")
 
-    self_update = sub.add_parser("self-update")
-    _add_target_profile_timeout(self_update)
-    self_update.add_argument("--url", required=True)
-    self_update.add_argument("--install-dir", required=True)
-    self_update.add_argument("--sha256")
-    self_update.add_argument("--backup-dir")
-    self_update.add_argument("--keep-backup", action="store_true")
-    self_update.add_argument("--no-start", action="store_true")
-    self_update.add_argument("--delay-seconds", type=int, default=3)
-
     profile = sub.add_parser("profile")
     profile_sub = profile.add_subparsers(dest="profile_action", required=True)
     profile_set = profile_sub.add_parser("set")
@@ -942,6 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
         "ps64": cmd_ps64,
         "ps-file": cmd_ps_file,
         "ps-stdin": cmd_ps_stdin,
+        "ps-status": cmd_ps_status,
+        "ps-cancel": cmd_ps_cancel,
         "ls": cmd_ls,
         "read": cmd_read,
         "write": cmd_write,
@@ -954,14 +1153,13 @@ def main(argv: list[str] | None = None) -> int:
         "logs": cmd_logs,
         "sync-dir": cmd_sync_dir,
         "sync-mod": cmd_sync_mod,
-        "self-update": cmd_self_update,
         "profile": cmd_profile,
     }
     try:
         return handlers[args.command_name](args, config)
     except (HTTPError, URLError) as exc:
         print(f"bridge api error: {exc}", file=sys.stderr)
-        print("hint: confirm the host bridge GUI is running and the Skill API token is current.", file=sys.stderr)
+        print(f"hint: {_bridge_api_error_hint(exc)}", file=sys.stderr)
         return 1
     except TimeoutError as exc:
         print(f"timeout: {exc}", file=sys.stderr)

@@ -11,8 +11,18 @@ from pathlib import Path
 import aiohttp
 import pytest
 
+from codex_lan_bridge import __version__
 from codex_lan_bridge.auth import make_password_record
-from codex_lan_bridge.desktop import AvailabilityGuard, activate, capabilities, list_windows, screenshot
+from codex_lan_bridge import desktop
+from codex_lan_bridge.desktop import (
+    AvailabilityGuard,
+    DesktopOperationError,
+    activate,
+    batch,
+    capabilities,
+    list_windows,
+    screenshot,
+)
 from codex_lan_bridge.host import HostBridge
 from codex_lan_bridge.slave import SlaveClient
 
@@ -24,6 +34,7 @@ GUGU_CLIENT = Path(__file__).resolve().parents[1] / "skills" / "gugu-computer-us
 def test_capabilities_reports_desktop_and_availability_operation() -> None:
     result = capabilities()
     assert result["platform"] == "windows"
+    assert result["bridge_version"] == __version__
     assert result["virtual_screen"]["width"] > 0
     assert "screenshot" in result["operations"]
     assert "availability" in result["operations"]
@@ -74,6 +85,109 @@ def test_activate_accepts_current_foreground_window() -> None:
     result = activate({"hwnd": foreground})
     assert result["hwnd"] == foreground
     assert "activated" in result
+
+
+def test_failed_activation_blocks_mouse_input(monkeypatch) -> None:
+    class FakeUser32:
+        def IsWindow(self, _hwnd):
+            return True
+
+        def ShowWindow(self, _hwnd, _mode):
+            return True
+
+        def ShowWindowAsync(self, _hwnd, _mode):
+            return True
+
+        def IsIconic(self, _hwnd):
+            return False
+
+        def GetForegroundWindow(self):
+            return 111
+
+        def GetWindowThreadProcessId(self, _hwnd, _pid):
+            return 7
+
+        def AttachThreadInput(self, *_args):
+            return True
+
+        def BringWindowToTop(self, _hwnd):
+            return True
+
+        def SetForegroundWindow(self, _hwnd):
+            return False
+
+        def SetActiveWindow(self, _hwnd):
+            return 0
+
+        def SetFocus(self, _hwnd):
+            return 0
+
+    class FakeKernel32:
+        def GetCurrentThreadId(self):
+            return 3
+
+    sent = []
+    monkeypatch.setattr(desktop, "user32", FakeUser32())
+    monkeypatch.setattr(desktop, "kernel32", FakeKernel32())
+    monkeypatch.setattr(desktop, "_send_inputs", lambda items: sent.extend(items))
+    with pytest.raises(DesktopOperationError, match="Input was not sent"):
+        desktop.mouse({"action": "click", "button": "left", "hwnd": 222, "activate": True, "x": 10, "y": 10})
+    assert len(sent) == 2
+    assert all(item.type == desktop.INPUT_KEYBOARD for item in sent)
+
+
+def test_batch_releases_held_inputs_on_error(monkeypatch) -> None:
+    key_events = []
+    mouse_events = []
+
+    class Guard:
+        def acquire(self, *_args, **_kwargs):
+            return {}
+
+    def fake_key(payload):
+        result = {"keys": payload["keys"] if isinstance(payload["keys"], list) else [payload["keys"]], "action": payload["action"]}
+        key_events.append(result)
+        return result
+
+    def fake_mouse(payload):
+        result = {"button": payload.get("button", "left"), "action": payload["action"]}
+        mouse_events.append(result)
+        return result
+
+    monkeypatch.setattr(desktop, "get_availability_guard", lambda: Guard())
+    monkeypatch.setattr(desktop, "key", fake_key)
+    monkeypatch.setattr(desktop, "mouse", fake_mouse)
+    with pytest.raises(DesktopOperationError, match="does not allow"):
+        batch(
+            {
+                "actions": [
+                    {"op": "key", "keys": ["ctrl"], "action": "down"},
+                    {"op": "mouse", "button": "left", "action": "down"},
+                    {"op": "screenshot"},
+                ]
+            }
+        )
+    assert key_events[-1] == {"keys": ["ctrl"], "action": "up"}
+    assert mouse_events[-1] == {"button": "left", "action": "up"}
+
+
+def test_batch_auto_releases_unbalanced_success(monkeypatch) -> None:
+    events = []
+
+    class Guard:
+        def acquire(self, *_args, **_kwargs):
+            return {}
+
+    def fake_key(payload):
+        result = {"keys": payload["keys"] if isinstance(payload["keys"], list) else [payload["keys"]], "action": payload["action"]}
+        events.append(result)
+        return result
+
+    monkeypatch.setattr(desktop, "get_availability_guard", lambda: Guard())
+    monkeypatch.setattr(desktop, "key", fake_key)
+    result = batch({"actions": [{"op": "key", "keys": ["shift"], "action": "down"}]})
+    assert result["auto_released"] == [{"keys": ["shift"], "action": "up"}]
+    assert events[-1]["action"] == "up"
 
 
 async def _wait_for(predicate, timeout: float = 8.0) -> None:

@@ -4,7 +4,31 @@ import pytest
 
 from codex_lan_bridge.auth import build_challenge_response, make_password_record, new_secret_b64, verify_challenge_response
 from codex_lan_bridge.constants import PROTOCOL_VERSION
-from codex_lan_bridge.protocol import BridgeProtocolError, parse_message, request, success_response
+from codex_lan_bridge.protocol import (
+    BridgeProtocolError,
+    parse_message,
+    remote_error_http_status,
+    request,
+    success_response,
+)
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [
+        ("host_offline", 502),
+        ("slave_disconnected", 502),
+        ("timeout", 504),
+        ("target_not_found", 404),
+        ("FileNotFoundError", 404),
+        ("PermissionError", 403),
+        ("ValueError", 400),
+        ("DesktopOperationError", 422),
+        ("AttributeError", 422),
+    ],
+)
+def test_remote_error_http_status_distinguishes_routing_and_operation_errors(code, status) -> None:
+    assert remote_error_http_status(code) == status
 
 
 def test_challenge_response_accepts_correct_password() -> None:

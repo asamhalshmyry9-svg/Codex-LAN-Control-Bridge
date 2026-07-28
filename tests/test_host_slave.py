@@ -251,7 +251,10 @@ async def test_skill_client_ps_file_grep_and_chunked_pull(tmp_path) -> None:
             env=env,
         )
         assert ps_result.returncode == 0, ps_result.stderr
-        assert "ps-file-ok" in json.loads(ps_result.stdout)["stdout"]
+        ps_output = json.loads(ps_result.stdout)
+        assert "ps-file-ok" in ps_output["stdout"]
+        assert ps_output["execution_id"] in ps_result.stderr
+        assert ps_output["cleanup"]["verified"] is True
 
         remote_log = tmp_path / "starsector.log"
         remote_log.write_text("noise\nCampaignCoopCombat ready\nERROR boom\n", encoding="utf-8")
@@ -305,6 +308,37 @@ async def test_skill_client_ps_file_grep_and_chunked_pull(tmp_path) -> None:
         assert pull_result.returncode == 0, pull_result.stderr
         assert local_file.read_bytes() == remote_file.read_bytes()
         assert json.loads(pull_result.stdout)["hash_match"] is True
+
+        push_source = tmp_path / "push-source.bin"
+        push_source.write_bytes((b"managed-chunk" * 220_000))
+        push_destination = tmp_path / "push-destination.bin"
+        push_result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                str(SKILL_CLIENT),
+                "push",
+                "--local",
+                str(push_source),
+                "--remote",
+                str(push_destination),
+                "--chunk-threshold",
+                "1m",
+                "--chunk-size",
+                "1m",
+                "--timeout",
+                "30",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        assert push_result.returncode == 0, push_result.stderr
+        push_json = json.loads(push_result.stdout)
+        assert push_json["mode"] == "chunked"
+        assert push_json["hash_match"] is True
+        assert push_destination.read_bytes() == push_source.read_bytes()
     finally:
         await _stop_slave_task(slave, slave_task)
         await host.stop()

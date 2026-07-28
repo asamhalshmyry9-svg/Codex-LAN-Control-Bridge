@@ -17,6 +17,20 @@ class BridgeRemoteError(RuntimeError):
         self.message = message
 
 
+def remote_error_http_status(code: str) -> int:
+    if code in {"host_offline", "slave_disconnected"}:
+        return 502
+    if code == "timeout":
+        return 504
+    if code in {"target_not_found", "FileNotFoundError", "KeyError"}:
+        return 404
+    if code in {"PermissionError"}:
+        return 403
+    if code in {"ambiguous_target", "unsupported_operation", "ValueError", "BridgeProtocolError"}:
+        return 400
+    return 422
+
+
 @dataclass(frozen=True)
 class Envelope:
     id: str | None
