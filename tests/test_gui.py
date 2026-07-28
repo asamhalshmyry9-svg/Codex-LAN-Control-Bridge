@@ -71,3 +71,38 @@ def test_update_download_cannot_start_twice(monkeypatch) -> None:
     window.allow_exit = True
     window.close()
     app.processEvents()
+
+
+def test_manual_update_check_is_immediate_and_cannot_start_twice(monkeypatch) -> None:
+    monkeypatch.setenv("QT_QPA_PLATFORM", os.environ.get("QT_QPA_PLATFORM", "offscreen"))
+    try:
+        from PyQt6.QtWidgets import QApplication
+        from codex_lan_bridge import gui
+    except Exception as exc:  # pragma: no cover - depends on local Qt availability
+        pytest.skip(f"PyQt6 is not available: {exc}")
+
+    app = QApplication.instance() or QApplication([])
+    starts = []
+    warnings = []
+    monkeypatch.setattr(gui.threading.Thread, "start", lambda thread: starts.append(thread))
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda *args: warnings.append(args))
+    window = gui.MainWindow()
+
+    window.check_for_updates(True)
+    first_dialog = window.update_check_dialog
+    window.check_for_updates(True)
+
+    assert len(starts) == 1
+    assert window.update_check_in_progress is True
+    assert first_dialog is not None
+    assert window.update_check_dialog is first_dialog
+    assert window.isVisible() is True
+
+    window._handle_update_result(None, RuntimeError("connection reset"), True)
+    assert window.update_check_in_progress is False
+    assert window.update_check_dialog is None
+    assert warnings
+
+    window.allow_exit = True
+    window.close()
+    app.processEvents()

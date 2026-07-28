@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QProgressDialog,
     QSpinBox,
     QSystemTrayIcon,
     QTableWidget,
@@ -414,6 +415,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.autostart_launch = autostart
         self.allow_exit = False
+        self.update_check_in_progress = False
+        self.update_check_manual = False
+        self.update_check_dialog: QProgressDialog | None = None
         self.update_in_progress = False
         self.update_dialog: UpdateProgressDialog | None = None
         self.update_cancel_event: threading.Event | None = None
@@ -539,6 +543,16 @@ class MainWindow(QMainWindow):
             self.update_dialog.raise_()
             self.update_dialog.activateWindow()
             return
+        if self.update_check_in_progress:
+            if manual:
+                self.update_check_manual = True
+                self._show_update_check_progress()
+            return
+
+        self.update_check_in_progress = True
+        self.update_check_manual = manual
+        if manual:
+            self._show_update_check_progress()
 
         def worker() -> None:
             try:
@@ -551,7 +565,29 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=worker, name="CodexLanBridgeUpdateCheck", daemon=True).start()
 
+    def _show_update_check_progress(self) -> None:
+        self.show_from_tray()
+        if self.update_check_dialog is None:
+            dialog = QProgressDialog("正在连接 GitHub 并检查最新版本...", "", 0, 0, self)
+            dialog.setWindowTitle("检查更新")
+            dialog.setCancelButton(None)
+            dialog.setMinimumDuration(0)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.setModal(False)
+            self.update_check_dialog = dialog
+        self.update_check_dialog.show()
+        self.update_check_dialog.raise_()
+        self.update_check_dialog.activateWindow()
+
     def _handle_update_result(self, release: object, error: object, manual: bool) -> None:
+        manual = manual or self.update_check_manual
+        self.update_check_in_progress = False
+        self.update_check_manual = False
+        if self.update_check_dialog is not None:
+            self.update_check_dialog.close()
+            self.update_check_dialog.deleteLater()
+            self.update_check_dialog = None
         if error is not None:
             if manual:
                 QMessageBox.warning(self, "检查更新失败", str(error))
