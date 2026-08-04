@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .constants import DEFAULT_COMMAND_TIMEOUT_SEC
+from .user_session import start_user_powershell
 
 
 DEFAULT_JOB_MEMORY_LIMIT_MB = 2048
@@ -451,6 +452,52 @@ async def run_powershell(
     }
 
 
+async def run_user_session_powershell(
+    command: str | None = None,
+    *,
+    script_b64: str | None = None,
+    cwd: str | None = None,
+    timeout_sec: int | float = DEFAULT_COMMAND_TIMEOUT_SEC,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Launch PowerShell in the active user's desktop session and detach it."""
+    if script_b64:
+        source = _decode_script_b64(script_b64)
+    elif command:
+        source = str(command)
+    else:
+        raise ValueError("PowerShell command or script_b64 must not be empty.")
+    if not 0 < float(timeout_sec) <= 86_400:
+        raise ValueError("timeout_sec must be between 0 and 86400 seconds.")
+    if env:
+        raise ValueError("user_session does not accept env overrides; set environment in the command.")
+    launch = await asyncio.to_thread(start_user_powershell, command=source, cwd=cwd)
+    launcher_pid = int(launch["launcher_pid"])
+    return {
+        "exit_code": 0,
+        "timed_out": False,
+        "cancelled": False,
+        "root_pid": launcher_pid,
+        "stdout": "",
+        "stderr": "",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+        "duration_ms": 0,
+        "cleanup": {
+            "reason": "detached_user_session",
+            "method": "CreateProcessAsUserW",
+            "verified": True,
+            "active_processes": 0,
+            "errors": [],
+        },
+        "detached": True,
+        "interactive_desktop": bool(launch.get("interactive_desktop")),
+        "session_id": int(launch.get("session_id", 0)),
+        "launcher_pid": launcher_pid,
+        "limits": None,
+    }
+
+
 @dataclass
 class _Execution:
     execution_id: str
@@ -520,17 +567,27 @@ class ShellExecutionManager:
             execution.root_pid = pid
 
         try:
-            result = await run_powershell(
-                str(payload.get("command") or "") or None,
-                script_b64=str(payload.get("script_b64") or "") or None,
-                cwd=payload.get("cwd"),
-                timeout_sec=payload.get("timeout_sec") or DEFAULT_COMMAND_TIMEOUT_SEC,
-                env=payload.get("env"),
-                memory_limit_mb=int(payload.get("memory_limit_mb") or DEFAULT_JOB_MEMORY_LIMIT_MB),
-                process_limit=int(payload.get("process_limit") or DEFAULT_JOB_PROCESS_LIMIT),
-                output_limit_bytes=int(payload.get("output_limit_bytes") or DEFAULT_OUTPUT_LIMIT_BYTES),
-                started_callback=started,
-            )
+            if bool(payload.get("user_session")):
+                result = await run_user_session_powershell(
+                    str(payload.get("command") or "") or None,
+                    script_b64=str(payload.get("script_b64") or "") or None,
+                    cwd=payload.get("cwd"),
+                    timeout_sec=payload.get("timeout_sec") or DEFAULT_COMMAND_TIMEOUT_SEC,
+                    env=payload.get("env"),
+                )
+                started(int(result["root_pid"]))
+            else:
+                result = await run_powershell(
+                    str(payload.get("command") or "") or None,
+                    script_b64=str(payload.get("script_b64") or "") or None,
+                    cwd=payload.get("cwd"),
+                    timeout_sec=payload.get("timeout_sec") or DEFAULT_COMMAND_TIMEOUT_SEC,
+                    env=payload.get("env"),
+                    memory_limit_mb=int(payload.get("memory_limit_mb") or DEFAULT_JOB_MEMORY_LIMIT_MB),
+                    process_limit=int(payload.get("process_limit") or DEFAULT_JOB_PROCESS_LIMIT),
+                    output_limit_bytes=int(payload.get("output_limit_bytes") or DEFAULT_OUTPUT_LIMIT_BYTES),
+                    started_callback=started,
+                )
             execution.result = result
             execution.root_pid = result.get("root_pid")
             if result.get("cleanup") and not result["cleanup"].get("verified"):

@@ -2,7 +2,7 @@
 
 `Codex 内网控制桥` 是面向 Windows 的个人局域网控制工具。应用保留“主机”和“从机”的组网称呼，网络内每台设备都具备控制能力：从机上的 Codex 可以控制主机、自己和其他从机。
 
-当前版本：`1.2.0`
+当前版本：`1.2.2`
 
 ## 主要能力
 
@@ -15,6 +15,7 @@
 - 可见更新进度：下载显示字节、总量、百分比和可靠速度，校验、解压、备份、安装、回滚与重启分别显示阶段状态。
 - Codex Skill：提供目标发现、PowerShell、文件读写、目录同步和日志检索命令。
 - 受管远程执行：PowerShell 运行在 Windows Job Object 中，支持 execution ID、状态查询、主动取消、超时整树终止和默认资源上限。
+- 用户会话启动：通过 `user_session_start_v1` 和 PowerShell `--user-session` 在目标当前登录用户的桌面会话中启动桥进程，不依赖 Computer Use。
 - GuGu Computer Use：通过桥原生协议枚举和激活窗口、截图、发送鼠标键盘与 Unicode 文本，并支持有界批量输入，不依赖 Codex 原生 Computer Use 登录态。
 - 远程可用性守卫：GUI 可长期启用防自动锁屏和自动睡眠；Codex 远控计划自动使用临时租约。主动 `Win+L`、手动睡眠和关闭物理显示器保持有效。
 
@@ -26,6 +27,8 @@
 4. 使用 Skill 的 `targets` 查看设备 ID，再用 `ps`、`read`、`write`、`push`、`pull` 等命令操作目标。
 
 桥 `v1.2.0` 及以上的目标会在 `targets` 中报告 `shell_jobs_v1`。远程 PowerShell 启动时 CLI 会立即输出 execution ID；调用端异常退出后，可用 `ps-status` 查询，用 `ps-cancel` 终止整棵进程树。没有该能力标记的旧目标仅允许短时诊断，不应执行递归扫描或在不明超时后重试。
+
+支持用户会话启动的目标还会报告 `user_session_start_v1`。使用 `--user-session` 时必须指定明确的目标 ID，旧目标不会静默降级为普通 shell。
 
 默认组网端口为 `8875`，监听局域网地址；本地 Skill API 端口为 `8876`，只监听 `127.0.0.1`。
 

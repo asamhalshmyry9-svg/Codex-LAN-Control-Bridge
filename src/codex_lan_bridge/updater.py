@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .constants import GITHUB_RELEASES_API
+from .constants import GITHUB_RELEASES_API, PACKAGE_NAME
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ def fetch_latest_release(timeout: float = 10) -> ReleaseInfo:
         data = json.loads(response.read().decode("utf-8"))
     assets = data.get("assets") or []
     asset = next(
-        (item for item in assets if item.get("name") == "CodexLanBridge-windows-x64.zip"),
+        (item for item in assets if item.get("name") == PACKAGE_NAME),
         None,
     )
     if not asset:
@@ -115,7 +115,7 @@ def _expected_sha256(release: ReleaseInfo, timeout: float) -> str:
     except Exception as exc:
         raise UpdateStageError("verifying", f"读取 SHA-256 校验信息失败：{exc}") from exc
     match = re.search(
-        r"(?im)^([0-9a-f]{64})\s+\*?CodexLanBridge-windows-x64\.zip\s*$",
+        rf"(?im)^([0-9a-f]{{64}})\s+\*?{re.escape(PACKAGE_NAME)}\s*$",
         text,
     )
     if not match:
@@ -195,9 +195,10 @@ def download_release(
             raise
         except Exception as exc:
             raise UpdateStageError("extracting", f"解压更新包失败：{exc}") from exc
-        candidates = list(extract_dir.rglob("CodexLanBridge.exe"))
+        executable_name = PACKAGE_NAME.removesuffix("-windows-x64.zip") + ".exe"
+        candidates = list(extract_dir.rglob(executable_name))
         if not candidates:
-            raise UpdateStageError("extracting", "更新包中没有 CodexLanBridge.exe")
+            raise UpdateStageError("extracting", f"更新包中没有 {executable_name}")
         _emit(progress, UpdateProgress("ready", "下载和校验完成，准备安装", 1, 1))
         succeeded = True
         return candidates[0].parent

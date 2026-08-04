@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.2.2 - 2026-08-04
+
+- 新增 `user_session_start_v1` 能力，通过 `CreateProcessAsUserW` 在当前登录用户的桌面会话中启动 PowerShell，支持主桥和影子桥以 PowerShell 方式互相启动。
+- CLI 的 `ps`、`ps64`、`ps-file` 和 `ps-stdin` 新增 `--user-session`，目标不支持时拒绝降级。
+- 同一源码支持 `CodexLanBridge` 和 `CodexShadowBridge` 变体，分别隔离配置目录、端口、更新包和版本标识。
+
 ## 1.2.1 - 2026-07-28
 
 - 手动检查更新时立即前置主窗口并显示检查进度，网络延迟或失败不再表现为按钮无响应。

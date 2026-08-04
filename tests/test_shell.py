@@ -104,6 +104,33 @@ async def test_run_powershell_uses_managed_hidden_process(monkeypatch, tmp_path)
     assert "-EncodedCommand" in captured["args"]
 
 
+@pytest.mark.asyncio
+async def test_user_session_launch_is_detached_and_not_job_managed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        shell,
+        "start_user_powershell",
+        lambda **kwargs: {
+            "launcher_pid": 456,
+            "session_id": 3,
+            "detached": True,
+            "interactive_desktop": True,
+        },
+    )
+
+    manager = shell.ShellExecutionManager()
+    started = await manager.start(
+        {"command": "Start-Process CodexLanBridge.exe", "user_session": True, "timeout_sec": 10}
+    )
+    assert started["state"] in {"running", "completed"}
+    result = await manager.wait(started["execution_id"])
+
+    assert result["exit_code"] == 0
+    assert result["detached"] is True
+    assert result["interactive_desktop"] is True
+    assert result["launcher_pid"] == 456
+    assert result["cleanup"]["method"] == "CreateProcessAsUserW"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Object integration test")
 @pytest.mark.asyncio
 async def test_timeout_kills_child_process_tree(tmp_path) -> None:

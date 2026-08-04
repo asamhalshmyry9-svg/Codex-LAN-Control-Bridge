@@ -83,7 +83,7 @@ def test_profile_set_works_without_bridge_config(tmp_path, monkeypatch, capsys) 
     assert code == 0
     output = json.loads(capsys.readouterr().out)
     assert output["profile"]["target"] == "target-1"
-    assert (tmp_path / "CodexLanBridge" / "profiles.json").exists()
+    assert (tmp_path / "config" / "profiles.json").exists()
 
 
 def test_help_lists_log_and_sync_commands() -> None:
@@ -95,6 +95,10 @@ def test_help_lists_log_and_sync_commands() -> None:
     assert "sync-dir" in result.stdout
     assert "ps-status" in result.stdout
     assert "ps-cancel" in result.stdout
+    user_session_help = subprocess.run(
+        [sys.executable, str(SCRIPT), "ps", "--help"], capture_output=True, text=True, check=False
+    )
+    assert "--user-session" in user_session_help.stdout
     assert "self-update" not in result.stdout
 
 
@@ -122,3 +126,25 @@ def test_old_target_falls_back_only_for_unsupported_managed_shell(monkeypatch, c
     assert [suffix for suffix, _payload in calls] == ["shell/start", "shell"]
     assert "script_b64" not in calls[-1][1]
     assert "cannot report status or cancel safely" in capsys.readouterr().err
+
+
+def test_user_session_requires_capability_and_never_uses_legacy_fallback(monkeypatch) -> None:
+    module = _load_module()
+    monkeypatch.setattr(
+        module,
+        "_request_json",
+        lambda *_args, **_kwargs: {
+            "targets": [{"client_id": "target-1", "capabilities": ["shell_jobs_v1"]}]
+        },
+    )
+    try:
+        module._run_managed_shell(
+            {"api_url": "http://bridge", "token": "token"},
+            "target-1",
+            {"command": "Start-Process CodexLanBridge.exe", "user_session": True},
+            timeout=10,
+        )
+    except RuntimeError as exc:
+        assert "user_session_start_v1" in str(exc)
+    else:
+        raise AssertionError("unsupported user-session target must be rejected")
