@@ -26,6 +26,7 @@ Run `skills/codex-lan-bridge/scripts/bridge_client.py`.
 - `ps64 --target <id> --timeout <sec> --command <script>`: execute a complex script without local shell expansion.
 - `ps-file --target <id> --timeout <sec> --script <local.ps1>`: execute a UTF-8 script file.
 - `ps-stdin --target <id> --timeout <sec>`: execute script text read from stdin.
+- Add `--user-session` to `ps`, `ps64`, `ps-file`, or `ps-stdin` to launch PowerShell in the active user's Windows desktop session. This requires `user_session_start_v1`, requires an explicit target ID, and deliberately detaches the launched process.
 - `ps-status --target <id> --execution-id <id>`: query `starting`, `running`, `completed`, `timed_out`, `cancelled`, `failed`, or `cleanup_failed` state.
 - `ps-cancel --target <id> --execution-id <id>`: cancel a managed shell job and its descendants.
 - `ls`, `read`, `write`, `delete`: perform remote filesystem operations.
@@ -34,7 +35,7 @@ Run `skills/codex-lan-bridge/scripts/bridge_client.py`.
 - `sync-dir`, `sync-mod`: synchronize and verify application content.
 - `profile set|show|list`: store repeated target and path mappings.
 
-The client reads `CODEX_LAN_BRIDGE_URL` and `CODEX_LAN_BRIDGE_TOKEN` first, then `%APPDATA%\CodexLanBridge\skill_config.json`.
+The client reads `CODEX_LAN_BRIDGE_URL` and `CODEX_LAN_BRIDGE_TOKEN` first, then `CODEX_LAN_BRIDGE_CONFIG_DIR\skill_config.json` when that override is set, otherwise `%APPDATA%\CodexLanBridge\skill_config.json`. Set the override to `%APPDATA%\CodexShadowBridge` when intentionally using the shadow control plane.
 
 ## Managed Shell Lifecycle
 
@@ -42,8 +43,10 @@ The client reads `CODEX_LAN_BRIDGE_URL` and `CODEX_LAN_BRIDGE_TOKEN` first, then
 - A shell job has a wall-clock timeout, a default 2 GiB aggregate memory limit, a 64-process limit, and a 16 MiB captured-output limit. Raise a limit only for a concrete, reviewed need.
 - Timeout, cancellation, HTTP disconnect, peer disconnect, bridge shutdown, parent-process exit, and execution failure all trigger bounded tree cleanup.
 - Ordinary shell jobs are never detached. Children cannot outlive the remote call. Long-lived services require an explicit user-managed, visible launch workflow outside ordinary bridge shell execution.
+- User-session launches are the explicit exception for starting a bridge or other user-session process. They use `CreateProcessAsUserW` on `winsta0\\default`, return the launcher PID and session ID, and are not placed in the ordinary Job Object. The command itself must start the long-lived process.
 - `ps-file`, `ps-stdin`, and `ps64` submit script text directly to the managed PowerShell process. They must not create a second wrapper PowerShell.
 - Targets without `shell_jobs_v1` use a legacy compatibility path that cannot query or cancel execution reliably. Limit legacy use to short diagnostics, never retry after an ambiguous timeout, and upgrade the target through the human-operated GUI before high-risk work.
+- Targets without `user_session_start_v1` must not receive `--user-session`; the CLI refuses to fall back to an ordinary shell.
 
 ## Script Design Rules
 

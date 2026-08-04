@@ -39,6 +39,9 @@ class BridgeArgumentParser(argparse.ArgumentParser):
 
 
 def _default_config_path() -> Path:
+    override = os.environ.get("CODEX_LAN_BRIDGE_CONFIG_DIR")
+    if override:
+        return Path(override) / "skill_config.json"
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "CodexLanBridge" / "skill_config.json"
@@ -46,6 +49,9 @@ def _default_config_path() -> Path:
 
 
 def _profiles_path() -> Path:
+    override = os.environ.get("CODEX_LAN_BRIDGE_CONFIG_DIR")
+    if override:
+        return Path(override) / "profiles.json"
     appdata = os.environ.get("APPDATA")
     if appdata:
         return Path(appdata) / "CodexLanBridge" / "profiles.json"
@@ -119,6 +125,18 @@ def _resolve_target(args: argparse.Namespace) -> str:
     if profile and profile.get("target"):
         return profile["target"]
     return "default"
+
+
+def _require_target_capability(config: dict[str, str], target: str, capability: str) -> None:
+    if target in {"", "default", "_default"}:
+        raise ValueError(f"{capability} requires an explicit --target or profile target.")
+    data = _request_json("GET", config["api_url"], config["token"], "/api/v1/targets", timeout=15)
+    matches = [item for item in data.get("targets", []) if str(item.get("client_id")) == target]
+    if len(matches) != 1:
+        raise ValueError(f"Target is not uniquely visible in bridge targets: {target}")
+    capabilities = {str(item) for item in matches[0].get("capabilities") or []}
+    if capability not in capabilities:
+        raise RuntimeError(f"Target {target} does not advertise required capability {capability}; refusing fallback.")
 
 
 def _request_json(
@@ -240,6 +258,9 @@ def _run_managed_shell(
     timeout: float,
     legacy_command: str | None = None,
 ) -> dict[str, Any]:
+    user_session = bool(payload.get("user_session"))
+    if user_session:
+        _require_target_capability(config, target, "user_session_start_v1")
     execution_id = str(payload.get("execution_id") or uuid.uuid4().hex)
     managed_payload = dict(payload) | {"execution_id": execution_id, "timeout_sec": timeout}
     try:
@@ -251,7 +272,7 @@ def _run_managed_shell(
             and "shell.start" in detail
             and ("unsupported" in detail.lower() or "不支持" in detail)
         )
-        if not unsupported:
+        if not unsupported or user_session:
             raise
         fallback = dict(payload)
         if legacy_command is not None:
@@ -397,6 +418,8 @@ def cmd_ps(args: argparse.Namespace, config: dict[str, str]) -> int:
         payload["timeout_sec"] = args.timeout
     if args.env:
         payload["env"] = dict(item.split("=", 1) for item in args.env)
+    if args.user_session:
+        payload["user_session"] = True
     for name in ("memory_limit_mb", "process_limit", "output_limit_bytes"):
         value = getattr(args, name, None)
         if value is not None:
@@ -413,6 +436,14 @@ def cmd_ps(args: argparse.Namespace, config: dict[str, str]) -> int:
 
 
 def cmd_ps64(args: argparse.Namespace, config: dict[str, str]) -> int:
+    if args.user_session:
+        payload: dict[str, Any] = {"command": args.command, "user_session": True}
+        if args.cwd:
+            payload["cwd"] = args.cwd
+        payload.update(_shell_limits(args))
+        result = _run_managed_shell(config, _resolve_target(args), payload, timeout=args.timeout)
+        _print_json(result)
+        return 0
     result = _run_script(
         config,
         _resolve_target(args),
@@ -427,6 +458,14 @@ def cmd_ps64(args: argparse.Namespace, config: dict[str, str]) -> int:
 
 def cmd_ps_file(args: argparse.Namespace, config: dict[str, str]) -> int:
     script = Path(args.script).read_text(encoding=args.encoding)
+    if args.user_session:
+        payload: dict[str, Any] = {"script_b64": _utf16_b64(script), "user_session": True}
+        if args.cwd:
+            payload["cwd"] = args.cwd
+        payload.update(_shell_limits(args))
+        result = _run_managed_shell(config, _resolve_target(args), payload, timeout=args.timeout)
+        _print_json(result)
+        return 0
     result = _run_script(
         config,
         _resolve_target(args),
@@ -443,6 +482,14 @@ def cmd_ps_stdin(args: argparse.Namespace, config: dict[str, str]) -> int:
     script = sys.stdin.read()
     if not script.strip():
         raise ValueError("ps-stdin requires script content on stdin")
+    if args.user_session:
+        payload: dict[str, Any] = {"script_b64": _utf16_b64(script), "user_session": True}
+        if args.cwd:
+            payload["cwd"] = args.cwd
+        payload.update(_shell_limits(args))
+        result = _run_managed_shell(config, _resolve_target(args), payload, timeout=args.timeout)
+        _print_json(result)
+        return 0
     result = _run_script(
         config,
         _resolve_target(args),
@@ -621,7 +668,9 @@ try {{
     $output.Dispose()
   }}
   $actualSize = (Get-Item -LiteralPath $temporary).Length
-  $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $temporary).Hash.ToLowerInvariant()
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($temporary)
+  try {{ $actualHash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }} finally {{ $stream.Dispose(); $sha.Dispose() }}
   if ($actualSize -ne {size}) {{ throw "Reassembled size mismatch: $actualSize != {size}" }}
   if ($actualHash -ne {_ps_quote(local_hash)}) {{ throw "Reassembled SHA-256 mismatch: $actualHash" }}
   if (Test-Path -LiteralPath $destination) {{
@@ -673,7 +722,7 @@ try {{
 def _remote_file_hash(config: dict[str, str], target: str, path: str, timeout: float) -> str:
     script = (
         "$ErrorActionPreference='Stop'\n"
-        f"(Get-FileHash -Algorithm SHA256 -LiteralPath {_ps_quote(path)}).Hash.ToLowerInvariant()\n"
+        f"$sha=[Security.Cryptography.SHA256]::Create(); $stream=[IO.File]::OpenRead({_ps_quote(path)}); try {{ ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }} finally {{ $stream.Dispose(); $sha.Dispose() }}\n"
     )
     result = _run_script(config, target, script, timeout=timeout)
     _require_shell_success(result)
@@ -872,7 +921,9 @@ Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {{
   $totalBytes += $_.Length
   if ($_.Extension -ieq '.jar') {{
     $rel = $_.FullName.Substring($root.Length).TrimStart('\\')
-    $jarHashes[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($_.FullName)
+    try {{ $jarHashes[$rel] = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }} finally {{ $stream.Dispose(); $sha.Dispose() }}
   }}
 }}
 [pscustomobject]@{{
@@ -967,6 +1018,11 @@ def _add_shell_limits(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--memory-limit-mb", type=int)
     parser.add_argument("--process-limit", type=int)
     parser.add_argument("--output-limit-bytes", type=int)
+    parser.add_argument(
+        "--user-session",
+        action="store_true",
+        help="launch PowerShell in the active user's desktop session and detach it",
+    )
 
 
 def _shell_limits(args: argparse.Namespace) -> dict[str, int | None]:
