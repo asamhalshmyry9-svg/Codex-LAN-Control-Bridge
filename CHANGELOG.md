@@ -1,5 +1,11 @@
 # 更新日志
 
+## 1.2.3 - 2026-08-08
+
+- 指定 HWND 的窗口截图默认临时置顶，等待窗口重绘后抓屏，并在成功或失败时恢复原置顶状态。
+- 新增 `--no-topmost` 和 `--topmost-settle-ms`，允许显式保留当前 Z 序或调整重绘等待时间。
+- 桌面能力列表新增 `temporary-topmost-window`，截图元数据记录置顶应用与恢复结果。
+
 ## 1.2.2 - 2026-08-04
 
 - 新增 `user_session_start_v1` 能力，通过 `CreateProcessAsUserW` 在当前登录用户的桌面会话中启动 PowerShell，支持主桥和影子桥以 PowerShell 方式互相启动。

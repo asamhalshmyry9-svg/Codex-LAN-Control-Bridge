@@ -285,7 +285,15 @@ def cmd_windows(args: argparse.Namespace) -> None:
 def cmd_screenshot(args: argparse.Namespace) -> None:
     destination = Path(args.out).expanduser().resolve()
     image_format = _image_format(destination, args.format)
-    payload = _window_payload(args) | {"client": args.client, "print_window": not args.screen_copy, "format": image_format, "quality": args.quality, "max_width": args.max_width}
+    payload = _window_payload(args) | {
+        "client": args.client,
+        "print_window": not args.screen_copy,
+        "topmost": not args.no_topmost,
+        "topmost_settle_ms": args.topmost_settle_ms,
+        "format": image_format,
+        "quality": args.quality,
+        "max_width": args.max_width,
+    }
     result = _post(args, "screenshot", payload)
     encoded = result.pop("image_b64", None)
     if not isinstance(encoded, str) or not encoded:
@@ -299,6 +307,8 @@ def cmd_screenshot(args: argparse.Namespace) -> None:
             None,
         )
     if args.hwnd:
+        if not args.no_topmost and not result.get("temporary_topmost"):
+            raise ValueError("Target bridge does not support temporary-topmost window screenshots")
         _validate_capture_consistency(result, args.client)
     metadata = result | {
         "target": args.target,
@@ -402,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     identify = sub.add_parser("identify"); _target(identify); identify.set_defaults(handler=cmd_identify)
     capabilities = sub.add_parser("capabilities"); _target(capabilities); capabilities.set_defaults(handler=cmd_capabilities)
     windows = sub.add_parser("windows"); _target(windows); windows.add_argument("--title"); windows.add_argument("--process"); windows.add_argument("--include-hidden", action="store_true"); windows.add_argument("--limit", type=int, default=256); windows.set_defaults(handler=cmd_windows)
-    screenshot = sub.add_parser("screenshot"); _target(screenshot); screenshot.add_argument("--out", required=True); screenshot.add_argument("--hwnd", type=int); screenshot.add_argument("--client", action="store_true"); screenshot.add_argument("--screen-copy", action="store_true"); screenshot.add_argument("--format", choices=["auto", "jpeg", "jpg", "png"], default="auto"); screenshot.add_argument("--quality", type=int, default=78); screenshot.add_argument("--max-width", type=int, default=1920); screenshot.add_argument("--metadata-out"); screenshot.add_argument("--no-metadata", action="store_true"); screenshot.set_defaults(handler=cmd_screenshot)
+    screenshot = sub.add_parser("screenshot"); _target(screenshot); screenshot.add_argument("--out", required=True); screenshot.add_argument("--hwnd", type=int); screenshot.add_argument("--client", action="store_true"); screenshot.add_argument("--screen-copy", action="store_true"); screenshot.add_argument("--no-topmost", action="store_true"); screenshot.add_argument("--topmost-settle-ms", type=int, default=100); screenshot.add_argument("--format", choices=["auto", "jpeg", "jpg", "png"], default="auto"); screenshot.add_argument("--quality", type=int, default=78); screenshot.add_argument("--max-width", type=int, default=1920); screenshot.add_argument("--metadata-out"); screenshot.add_argument("--no-metadata", action="store_true"); screenshot.set_defaults(handler=cmd_screenshot)
     map_point = sub.add_parser("map-point"); map_point.add_argument("--screenshot", required=True); map_point.add_argument("--metadata"); map_point.add_argument("--x", type=int, required=True); map_point.add_argument("--y", type=int, required=True); map_point.set_defaults(handler=cmd_map_point)
     activate = sub.add_parser("activate"); _target(activate); activate.add_argument("--hwnd", type=int, required=True); activate.set_defaults(handler=cmd_activate)
     mouse = sub.add_parser("mouse"); _target(mouse); mouse.add_argument("--action", choices=["move", "click", "double_click", "down", "up", "scroll", "hscroll"], required=True); mouse.add_argument("--button", choices=["left", "right", "middle"], default="left"); mouse.add_argument("--x", type=int); mouse.add_argument("--y", type=int); mouse.add_argument("--hwnd", type=int); mouse.add_argument("--delta", type=int); mouse.add_argument("--count", type=int); mouse.add_argument("--activate", action="store_true"); mouse.add_argument("--from-screenshot"); mouse.add_argument("--metadata"); mouse.add_argument("--max-screenshot-age", type=float, default=30.0); mouse.add_argument("--allow-stale-screenshot", action="store_true"); mouse.add_argument("--allow-absolute", action="store_true"); mouse.set_defaults(handler=cmd_mouse)

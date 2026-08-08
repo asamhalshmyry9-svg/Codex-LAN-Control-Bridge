@@ -30,6 +30,18 @@ def test_help_lists_desktop_and_availability_commands() -> None:
     assert "map-point" in result.stdout
 
 
+def test_screenshot_help_enables_temporary_topmost_by_default() -> None:
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "screenshot", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "--no-topmost" in result.stdout
+    assert "--topmost-settle-ms" in result.stdout
+
+
 def test_env_config_uses_lan_bridge(monkeypatch) -> None:
     module = _load_module()
     monkeypatch.setenv("CODEX_LAN_BRIDGE_URL", "http://127.0.0.1:8876")

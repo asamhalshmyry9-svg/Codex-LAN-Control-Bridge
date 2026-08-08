@@ -89,6 +89,18 @@ if os.name == "nt":
     user32.SetForegroundWindow.restype = wintypes.BOOL
     user32.SetActiveWindow.argtypes = [wintypes.HWND]
     user32.SetActiveWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -161,6 +173,14 @@ SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+HWND_TOPMOST = wintypes.HWND(-1)
+HWND_NOTOPMOST = wintypes.HWND(-2)
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_NOOWNERZORDER = 0x0200
 
 
 VK: dict[str, int] = {
@@ -408,6 +428,7 @@ def _window_info(hwnd: int) -> dict[str, Any]:
         "process_path": process_path,
         "visible": bool(user32.IsWindowVisible(hwnd)),
         "minimized": bool(user32.IsIconic(hwnd)),
+        "topmost": _window_is_topmost(hwnd),
         "foreground": int(hwnd) == int(user32.GetForegroundWindow() or 0),
         "rect": {"x": x, "y": y, "width": width, "height": height},
         "client_rect": {
@@ -419,6 +440,25 @@ def _window_info(hwnd: int) -> dict[str, Any]:
     }
 
 
+def _window_is_topmost(hwnd: int) -> bool:
+    if not hwnd or not user32.IsWindow(hwnd):
+        raise DesktopOperationError(f"Window does not exist: {hwnd}")
+    return bool(int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & WS_EX_TOPMOST)
+
+
+def _set_window_topmost(hwnd: int, enabled: bool) -> None:
+    insert_after = HWND_TOPMOST if enabled else HWND_NOTOPMOST
+    flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    if not user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags):
+        raise DesktopOperationError(f"SetWindowPos failed for {hwnd}: {ctypes.get_last_error()}")
+    deadline = time.monotonic() + 0.5
+    while _window_is_topmost(hwnd) != enabled and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if _window_is_topmost(hwnd) != enabled:
+        state = "topmost" if enabled else "not-topmost"
+        raise DesktopOperationError(f"Window {hwnd} did not become {state}.")
+
+
 def capabilities() -> dict[str, Any]:
     _require_windows()
     x, y, width, height = _virtual_bounds()
@@ -428,7 +468,7 @@ def capabilities() -> dict[str, Any]:
         "interactive_desktop": _input_desktop_available(),
         "virtual_screen": {"x": x, "y": y, "width": width, "height": height},
         "operations": ["availability", "capabilities", "windows", "screenshot", "activate", "mouse", "key", "type", "batch"],
-        "capture": ["virtual-screen", "visible-window", "print-window"],
+        "capture": ["virtual-screen", "visible-window", "print-window", "temporary-topmost-window"],
         "input": "SendInput",
     }
 
@@ -518,6 +558,39 @@ def _capture_bgra(x: int, y: int, width: int, height: int, hwnd: int | None, pri
             user32.ReleaseDC(0, screen_dc)
 
 
+def _capture_with_temporary_topmost(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    hwnd: int | None,
+    print_window: bool,
+    *,
+    enabled: bool,
+    settle_ms: int,
+) -> tuple[bytes, dict[str, Any]]:
+    requested = bool(hwnd and enabled)
+    was_topmost = _window_is_topmost(hwnd) if hwnd else None
+    state = {
+        "requested": requested,
+        "was_topmost": was_topmost,
+        "applied": False,
+        "restored": False,
+        "settle_ms": settle_ms if requested else 0,
+    }
+    if requested and not was_topmost:
+        _set_window_topmost(hwnd, True)
+        state["applied"] = True
+        if settle_ms:
+            time.sleep(settle_ms / 1000)
+    try:
+        return _capture_bgra(x, y, width, height, hwnd, print_window), state
+    finally:
+        if state["applied"]:
+            _set_window_topmost(hwnd, False)
+        state["restored"] = bool(not hwnd or _window_is_topmost(hwnd) == was_topmost)
+
+
 def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
     _require_windows()
     hwnd_value = payload.get("hwnd")
@@ -539,7 +612,18 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
     # cropped as a client-area capture without shifting pixels, so client
     # captures use the visible screen region and share coordinates with input.
     effective_print_window = requested_print_window and bool(hwnd) and not client
-    raw = _capture_bgra(x, y, width, height, hwnd, effective_print_window)
+    temporary_topmost = bool(hwnd and payload.get("topmost", True))
+    settle_ms = max(0, min(int(payload.get("topmost_settle_ms", 100)), 1000))
+    raw, topmost = _capture_with_temporary_topmost(
+        x,
+        y,
+        width,
+        height,
+        hwnd,
+        effective_print_window,
+        enabled=temporary_topmost,
+        settle_ms=settle_ms,
+    )
 
     from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, Qt
     from PyQt6.QtGui import QImage
@@ -579,6 +663,7 @@ def screenshot(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "client": client,
         "capture_method": "print-window" if effective_print_window else "screen-copy",
+        "temporary_topmost": topmost,
         "window": window,
         "hwnd": hwnd,
         "captured_at": time.time(),

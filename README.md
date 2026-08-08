@@ -2,7 +2,7 @@
 
 `Codex 内网控制桥` 是面向 Windows 的个人局域网控制工具。应用保留“主机”和“从机”的组网称呼，网络内每台设备都具备控制能力：从机上的 Codex 可以控制主机、自己和其他从机。
 
-当前版本：`1.2.2`
+当前版本：`1.2.3`
 
 ## 主要能力
 
@@ -16,7 +16,7 @@
 - Codex Skill：提供目标发现、PowerShell、文件读写、目录同步和日志检索命令。
 - 受管远程执行：PowerShell 运行在 Windows Job Object 中，支持 execution ID、状态查询、主动取消、超时整树终止和默认资源上限。
 - 用户会话启动：通过 `user_session_start_v1` 和 PowerShell `--user-session` 在目标当前登录用户的桌面会话中启动桥进程，不依赖 Computer Use。
-- GuGu Computer Use：通过桥原生协议枚举和激活窗口、截图、发送鼠标键盘与 Unicode 文本，并支持有界批量输入，不依赖 Codex 原生 Computer Use 登录态。
+- GuGu Computer Use：通过桥原生协议枚举和激活窗口、截图、发送鼠标键盘与 Unicode 文本，并支持窗口截图前临时置顶、截图后恢复原状态以及有界批量输入，不依赖 Codex 原生 Computer Use 登录态。
 - 远程可用性守卫：GUI 可长期启用防自动锁屏和自动睡眠；Codex 远控计划自动使用临时租约。主动 `Win+L`、手动睡眠和关闭物理显示器保持有效。
 
 ## 快速使用

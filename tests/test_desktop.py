@@ -66,6 +66,60 @@ def test_visible_desktop_screenshot_encodes_image() -> None:
     assert len(base64.b64decode(result["image_b64"])) == result["bytes"]
 
 
+def test_window_capture_temporarily_sets_and_restores_topmost(monkeypatch) -> None:
+    topmost = False
+    events = []
+
+    def fake_is_topmost(_hwnd):
+        return topmost
+
+    def fake_set_topmost(_hwnd, enabled):
+        nonlocal topmost
+        topmost = enabled
+        events.append(enabled)
+
+    def fake_capture(*_args):
+        assert topmost is True
+        events.append("capture")
+        return b"pixels"
+
+    monkeypatch.setattr(desktop, "_window_is_topmost", fake_is_topmost)
+    monkeypatch.setattr(desktop, "_set_window_topmost", fake_set_topmost)
+    monkeypatch.setattr(desktop, "_capture_bgra", fake_capture)
+    raw, state = desktop._capture_with_temporary_topmost(
+        0, 0, 10, 10, 123, False, enabled=True, settle_ms=0
+    )
+    assert raw == b"pixels"
+    assert events == [True, "capture", False]
+    assert state == {
+        "requested": True,
+        "was_topmost": False,
+        "applied": True,
+        "restored": True,
+        "settle_ms": 0,
+    }
+
+
+def test_window_capture_restores_topmost_after_capture_failure(monkeypatch) -> None:
+    topmost = False
+
+    def fake_is_topmost(_hwnd):
+        return topmost
+
+    def fake_set_topmost(_hwnd, enabled):
+        nonlocal topmost
+        topmost = enabled
+
+    monkeypatch.setattr(desktop, "_window_is_topmost", fake_is_topmost)
+    monkeypatch.setattr(desktop, "_set_window_topmost", fake_set_topmost)
+    monkeypatch.setattr(desktop, "_capture_bgra", lambda *_args: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        desktop._capture_with_temporary_topmost(
+            0, 0, 10, 10, 123, False, enabled=True, settle_ms=0
+        )
+    assert topmost is False
+
+
 def test_window_listing_includes_process_identity() -> None:
     result = list_windows({"limit": 256})
     assert result["windows"]

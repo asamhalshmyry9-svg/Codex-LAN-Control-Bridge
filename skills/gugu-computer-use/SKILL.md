@@ -58,7 +58,7 @@ python scripts/gugu_computer.py availability --target <id> release --owner <task
 - `identify --target <id>`: show the current machine and selected target together.
 - `capabilities --target <id>`: inspect desktop availability and virtual-screen bounds.
 - `windows --target <id> [--process <regex>] [--title <regex>]`: enumerate HWNDs with process identity.
-- `screenshot --target <id> --out <path> [--hwnd <n>] [--client]`: capture a desktop or window and write coordinate metadata.
+- `screenshot --target <id> --out <path> [--hwnd <n>] [--client]`: capture a desktop or window and write coordinate metadata. HWND captures temporarily set the window topmost by default, wait for repaint, then restore its original topmost state; use `--no-topmost` only when preserving the current Z-order matters more than occlusion-free capture.
 - `map-point --screenshot <path> --x <n> --y <n>`: preview image-to-input coordinate mapping.
 - `activate --target <id> --hwnd <n>`: restore and foreground a window.
 - `mouse`, `key`, `type`: send input; use `--activate` only after verifying the HWND.
@@ -69,6 +69,7 @@ python scripts/gugu_computer.py availability --target <id> release --owner <task
 
 - Treat a locked, logged-out, disconnected, UAC-secure, or sleeping target as unavailable. Do not attempt credential entry.
 - Treat `PrintWindow` output as untrusted until visually checked; retry GPU surfaces with `--screen-copy` after foregrounding.
+- Keep automatic temporary topmost enabled for HWND screenshots. It avoids capturing overlapping windows without stealing keyboard focus or leaving the target permanently topmost.
 - If a target request returns HTTP 502, rerun `targets`; retry once only while the exact target remains online.
 - If `activate` reports `GetCurrentThreadId` missing, the target bridge predates the Win32 activation fix. Stop desktop input on that target and report that its bridge must be updated.
 - A successful API response does not prove the image is current or nonblank. Validate captures visually.
